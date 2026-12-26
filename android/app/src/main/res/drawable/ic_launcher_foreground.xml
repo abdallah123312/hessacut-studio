@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Film / lecture frame -->
+    <path
+        android:pathData="M31,34 C31,30.69 33.69,28 37,28 L71,28 C74.31,28 77,30.69 77,34 L77,64 C77,67.31 74.31,70 71,70 L37,70 C33.69,70 31,67.31 31,64 Z"
+        android:strokeWidth="4.2"
+        android:strokeColor="#14B8A6"
+        android:fillColor="#162936" />
+    <!-- Play / lecture triangle -->
+    <path
+        android:pathData="M49,40 L63,49 L49,58 Z"
+        android:fillColor="#F59E0B" />
+    <!-- Timeline cut strip -->
+    <path
+        android:pathData="M28,77 L46,77"
+        android:strokeWidth="5"
+        android:strokeLineCap="round"
+        android:strokeColor="#14B8A6" />
+    <path
+        android:pathData="M52,77 L61,77"
+        android:strokeWidth="5"
+        android:strokeLineCap="round"
+        android:strokeColor="#F59E0B" />
+    <path
+        android:pathData="M67,77 L80,77"
+        android:strokeWidth="5"
+        android:strokeLineCap="round"
+        android:strokeColor="#38BDF8" />
+    <!-- Smart spark -->
+    <path
+        android:pathData="M79,22 L81,27 L86,29 L81,31 L79,36 L77,31 L72,29 L77,27 Z"
+        android:fillColor="#FBBF24" />
+</vector>
