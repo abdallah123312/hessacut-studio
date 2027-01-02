@@ -253,30 +253,77 @@ class SilenceEngine {
     return chapters;
   }
 
+  /// Calculates final exported lecture duration (ms) including cuts, trims, speed, intro, and outro.
+  static int finalEditedDurationMs(LectureProject project) {
+    final removed = totalRemovedMs(project);
+    final mainMs = (project.durationMs - removed).clamp(0, 10 * 3600 * 1000);
+    final speed = project.playbackSpeed.clamp(0.5, 3.0);
+    final spedMainMs = (mainMs / speed).round();
+    return (spedMainMs +
+            introDurationMs(project.branding) +
+            outroDurationMs(project.branding))
+        .clamp(0, 10 * 3600 * 1000);
+  }
+
+  /// Consolidates overly fragmented keep segments (e.g. 400+ cuts on a noisy 2h lecture)
+  /// by merging the smallest gaps first so Media3 Transformer stays fast and stable.
+  static List<TimeRange> consolidateKeepSegments(
+    List<TimeRange> segments, {
+    int maxSegments = 220,
+  }) {
+    if (segments.length <= maxSegments) return segments;
+    final list = List<TimeRange>.from(segments);
+    while (list.length > maxSegments) {
+      var bestIdx = 0;
+      var bestGap = 1 << 30;
+      for (var i = 0; i < list.length - 1; i++) {
+        final gap = list[i + 1].startMs - list[i].endMs;
+        if (gap < bestGap) {
+          bestGap = gap;
+          bestIdx = i;
+        }
+      }
+      final merged = TimeRange(
+        startMs: list[bestIdx].startMs,
+        endMs: list[bestIdx + 1].endMs,
+      );
+      list[bestIdx] = merged;
+      list.removeAt(bestIdx + 1);
+    }
+    return list;
+  }
+
   /// Generates copy-ready YouTube Chapters description text aligned to the final edited video.
   static String formatYouTubeChapters(LectureProject project) {
     if (project.chapters.isEmpty) return '';
     final sorted = [...project.chapters]
       ..sort((a, b) => a.timeMs.compareTo(b.timeMs));
-    final keeps = buildKeepSegments(
-      durationMs: project.durationMs,
-      silences: project.silence.intervals,
-      silenceTrimEnabled: project.silence.enabled,
-      mergeGapMs: project.silence.mergeGapMs,
-      trimStartMs: project.trimStartMs,
-      trimEndMs: project.trimEndMs,
-      manualCuts: project.manualCuts,
+    final keeps = consolidateKeepSegments(
+      buildKeepSegments(
+        durationMs: project.durationMs,
+        silences: project.silence.intervals,
+        silenceTrimEnabled: project.silence.enabled,
+        mergeGapMs: project.silence.mergeGapMs,
+        trimStartMs: project.trimStartMs,
+        trimEndMs: project.trimEndMs,
+        manualCuts: project.manualCuts,
+      ),
     );
     final introOffset = introDurationMs(project.branding);
+    final speed = project.playbackSpeed.clamp(0.5, 3.0);
     final lines = <String>[];
     for (final ch in sorted) {
       final mapped = ch.timeMs == 0
           ? 0
-          : mapOriginalToEditedMs(
-              originalMs: ch.timeMs,
-              keepSegments: keeps,
-              introOffsetMs: introOffset,
-            );
+          : (introOffset +
+                  (mapOriginalToEditedMs(
+                        originalMs: ch.timeMs,
+                        keepSegments: keeps,
+                        introOffsetMs: 0,
+                      ) /
+                      speed)
+                      .round())
+              .clamp(0, 10 * 3600 * 1000);
       lines.add('${formatTimestamp(mapped)} ${ch.title}');
     }
     return lines.join('\n');
@@ -284,12 +331,105 @@ class SilenceEngine {
 
   /// Estimates exported file size in bytes.
   static int estimateExportBytes(LectureProject project) {
-    final removed = totalRemovedMs(project);
-    final finalMs = (project.durationMs - removed + introDurationMs(project.branding) + outroDurationMs(project.branding))
-        .clamp(1000, 6 * 3600 * 1000);
+    final finalMs = finalEditedDurationMs(project).clamp(1000, 6 * 3600 * 1000);
     final vBps = project.exportSettings.bitrateFor(project.width, project.height);
     const aBps = 128_000;
     return (((vBps + aBps) / 8.0) * (finalMs / 1000.0)).round();
+  }
+
+  /// Maps original-timeline subtitle cues to final edited timeline (accounting for cuts, trim, speed).
+  static List<SubtitleCue> mapCuesToEditedTimeline(LectureProject project) {
+    if (project.subtitles.cues.isEmpty) return const [];
+    final keeps = consolidateKeepSegments(
+      buildKeepSegments(
+        durationMs: project.durationMs,
+        silences: project.silence.intervals,
+        silenceTrimEnabled: project.silence.enabled,
+        mergeGapMs: project.silence.mergeGapMs,
+        trimStartMs: project.trimStartMs,
+        trimEndMs: project.trimEndMs,
+        manualCuts: project.manualCuts,
+      ),
+    );
+    final speed = project.playbackSpeed.clamp(0.5, 3.0);
+    final out = <SubtitleCue>[];
+    for (final c in project.subtitles.cues) {
+      final t = c.text.trim();
+      if (t.isEmpty || c.endMs <= c.startMs) continue;
+      final sMs = (mapOriginalToEditedMs(originalMs: c.startMs, keepSegments: keeps) / speed).round();
+      final eMs = (mapOriginalToEditedMs(originalMs: c.endMs, keepSegments: keeps) / speed).round();
+      if (eMs > sMs + 120) {
+        out.add(c.copyWith(startMs: sMs, endMs: eMs));
+      }
+    }
+    out.sort((a, b) => a.startMs.compareTo(b.startMs));
+    return out;
+  }
+
+  /// Parses an SRT subtitle string into structured SubtitleCue entries.
+  static List<SubtitleCue> parseSrt(String raw) {
+    final normalized = raw.replaceAll('\r\n', '\n').replaceAll('\r', '\n').trim();
+    if (normalized.isEmpty) return const [];
+    final blocks = normalized.split(RegExp(r'\n{2,}'));
+    final cues = <SubtitleCue>[];
+    final timeRegex = RegExp(
+      r'(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})',
+    );
+    var idx = 0;
+    for (final block in blocks) {
+      final lines = block.split('\n').map((l) => l.trim()).where((l) => l.isNotEmpty).toList();
+      if (lines.length < 2) continue;
+      final timeLineIdx = lines.indexWhere((l) => timeRegex.hasMatch(l));
+      if (timeLineIdx < 0 || timeLineIdx + 1 >= lines.length) continue;
+      final m = timeRegex.firstMatch(lines[timeLineIdx])!;
+      int toMs(int h, int min, int s, int ms) =>
+          ((h * 3600) + (min * 60) + s) * 1000 + ms;
+      final start = toMs(
+        int.parse(m.group(1)!),
+        int.parse(m.group(2)!),
+        int.parse(m.group(3)!),
+        int.parse(m.group(4)!),
+      );
+      final end = toMs(
+        int.parse(m.group(5)!),
+        int.parse(m.group(6)!),
+        int.parse(m.group(7)!),
+        int.parse(m.group(8)!),
+      );
+      final text = lines.sublist(timeLineIdx + 1).join('\n').trim();
+      if (end > start && text.isNotEmpty) {
+        cues.add(SubtitleCue(
+          id: 'srt_${idx++}_$start',
+          startMs: start,
+          endMs: end,
+          text: text,
+        ));
+      }
+    }
+    return cues;
+  }
+
+  /// Formats SubtitleCue entries as standard UTF-8 SRT subtitle file text.
+  static String formatSrt(List<SubtitleCue> cues) {
+    final sorted = [...cues]..sort((a, b) => a.startMs.compareTo(b.startMs));
+    final buf = StringBuffer();
+    for (var i = 0; i < sorted.length; i++) {
+      final c = sorted[i];
+      buf.writeln('${i + 1}');
+      buf.writeln('${formatSrtTimestamp(c.startMs)} --> ${formatSrtTimestamp(c.endMs)}');
+      buf.writeln(c.text.trim());
+      buf.writeln();
+    }
+    return buf.toString().trimRight();
+  }
+
+  static String formatSrtTimestamp(int ms) {
+    final safe = ms.clamp(0, 99 * 3600 * 1000);
+    final h = (safe ~/ 3600000).toString().padLeft(2, '0');
+    final m = ((safe % 3600000) ~/ 60000).toString().padLeft(2, '0');
+    final s = ((safe % 60000) ~/ 1000).toString().padLeft(2, '0');
+    final millis = (safe % 1000).toString().padLeft(3, '0');
+    return '$h:$m:$s,$millis';
   }
 
   /// Parses "ss", "mm:ss", or "hh:mm:ss" into milliseconds. Returns null if invalid.

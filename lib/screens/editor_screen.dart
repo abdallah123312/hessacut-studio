@@ -57,7 +57,10 @@ class _EditorScreenState extends State<EditorScreen> {
     (Icons.hearing_disabled_rounded, 'الصمت'),
     (Icons.palette_outlined, 'الألوان'),
     (Icons.graphic_eq_rounded, 'الصوت'),
+    (Icons.blur_on_rounded, 'التمويه'),
+    (Icons.subtitles_outlined, 'الترجمة'),
     (Icons.branding_watermark_outlined, 'الهوية'),
+    (Icons.aspect_ratio_rounded, 'الإخراج'),
     (Icons.bookmarks_outlined, 'الفصول'),
   ];
 
@@ -172,6 +175,7 @@ class _EditorScreenState extends State<EditorScreen> {
       'color': _project.color.toJson(),
       'audio': _project.audio.toJson(),
       'branding': _project.branding.toJson(),
+      'blurRegions': _project.blurRegions.map((e) => e.toJson()).toList(),
       'showOriginal': _showOriginal,
     });
   }
@@ -356,7 +360,10 @@ class _EditorScreenState extends State<EditorScreen> {
                     _buildSilenceTab(),
                     _buildColorTab(),
                     _buildAudioTab(),
+                    _buildBlurTab(),
+                    _buildSubtitlesTab(),
                     _buildBrandingTab(),
+                    _buildFormatSpeedTab(),
                     _buildChaptersTab(),
                   ],
                 ),
@@ -1602,11 +1609,643 @@ class _EditorScreenState extends State<EditorScreen> {
               _project.copyWith(audio: a.copyWith(enabled: true, presetId: 'custom', gainDb: v)),
               pushUndo: false),
         ),
+        const Divider(height: 20),
+        _ToggleRow(
+          title: 'عزل ضوضاء متكيّف (Adaptive Hiss Denoise)',
+          value: a.adaptiveDenoiseEnabled,
+          onChanged: (v) => _mutate(_project.copyWith(
+              audio: a.copyWith(enabled: true, presetId: 'custom', adaptiveDenoiseEnabled: v))),
+        ),
+        if (a.adaptiveDenoiseEnabled)
+          StudioSliderTile(
+            label: 'قوة عزل الهسهسة والمروحة',
+            valueLabel: '${(a.adaptiveDenoiseStrength * 100).round()}%',
+            value: a.adaptiveDenoiseStrength,
+            min: 0.1,
+            max: 1.0,
+            accentColor: StudioColors.emerald,
+            onChanged: (v) => _mutate(
+                _project.copyWith(
+                    audio: a.copyWith(enabled: true, presetId: 'custom', adaptiveDenoiseStrength: v)),
+                pushUndo: false),
+          ),
+        const Divider(height: 20),
+        Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: StudioColors.card,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: StudioColors.border),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _ToggleRow(
+                title: 'خلفية صوتية هادية + Auto-Ducking',
+                value: _project.music.enabled,
+                onChanged: (v) => _mutate(
+                  _project.copyWith(music: _project.music.copyWith(enabled: v)),
+                  syncPlayer: false,
+                ),
+              ),
+              const Text(
+                'تنخفض الموسيقى تلقائياً وقت كلام المدرس وتعود بلطف في الفواصل والإنترو.',
+                style: TextStyle(color: StudioColors.textSecondary, fontSize: 11),
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: () async {
+                        final res = await NativeBridge.pickAudio();
+                        if (res == null) return;
+                        _mutate(
+                          _project.copyWith(
+                            music: _project.music.copyWith(
+                              enabled: true,
+                              audioUri: res['uri'] as String,
+                              displayName: res['displayName'] as String?,
+                            ),
+                          ),
+                          syncPlayer: false,
+                        );
+                      },
+                      icon: const Icon(Icons.music_note_rounded, size: 16),
+                      label: Text(
+                        _project.music.displayName ?? 'اختر ملف صوتي (MP3/M4A)',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 11.5),
+                      ),
+                    ),
+                  ),
+                  if (_project.music.audioUri != null)
+                    IconButton(
+                      onPressed: () => _mutate(
+                        _project.copyWith(
+                          music: _project.music.copyWith(
+                            enabled: false,
+                            audioUri: null,
+                            displayName: null,
+                          ),
+                        ),
+                        syncPlayer: false,
+                      ),
+                      icon: const Icon(Icons.close_rounded, color: StudioColors.rose, size: 18),
+                    ),
+                ],
+              ),
+              if (_project.music.enabled && _project.music.audioUri != null) ...[
+                StudioSliderTile(
+                  label: 'مستوى الخلفية الصوتية',
+                  valueLabel: '${(_project.music.volume * 100).round()}%',
+                  value: _project.music.volume,
+                  min: 0.05,
+                  max: 0.55,
+                  accentColor: StudioColors.amber,
+                  onChanged: (v) => _mutate(
+                    _project.copyWith(music: _project.music.copyWith(volume: v)),
+                    pushUndo: false,
+                    syncPlayer: false,
+                  ),
+                ),
+                StudioSliderTile(
+                  label: 'قوة الخفض وقت الكلام (Ducking)',
+                  valueLabel: '${(_project.music.duckingStrength * 100).round()}%',
+                  value: _project.music.duckingStrength,
+                  min: 0.2,
+                  max: 0.95,
+                  onChanged: (v) => _mutate(
+                    _project.copyWith(music: _project.music.copyWith(duckingStrength: v)),
+                    pushUndo: false,
+                    syncPlayer: false,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
       ],
     );
   }
 
-  // ===================== TAB 5: INTRO / OUTRO / BRANDING =====================
+  // ===================== TAB 6: PRIVACY BLUR MASKS =====================
+  Widget _buildBlurTab() {
+    final regions = _project.blurRegions;
+    return ListView(
+      padding: const EdgeInsets.all(14),
+      children: [
+        StudioSectionHeader(
+          title: 'تغطية وتمويه الخصوصية (Blur)',
+          subtitle: 'أخفِ الإشعارات أو أرقام الهاتف أو أي جزء في تسجيل الشاشة بـ GLSL Blur حقيقي (حتى 6 مناطق)',
+          trailing: FilledButton.icon(
+            style: FilledButton.styleFrom(
+              backgroundColor: StudioColors.primary,
+              foregroundColor: StudioColors.bg,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              minimumSize: Size.zero,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            ),
+            onPressed: regions.length >= 6
+                ? null
+                : () {
+                    final r = BlurRegion(
+                      id: 'blur_${DateTime.now().millisecondsSinceEpoch}',
+                      label: 'منطقة تمويه ${regions.length + 1}',
+                      x: 0.08 + (regions.length * 0.04) % 0.3,
+                      y: 0.06 + (regions.length * 0.08) % 0.4,
+                      width: 0.30,
+                      height: 0.14,
+                      strength: 0.85,
+                    );
+                    _mutate(_project.copyWith(blurRegions: [...regions, r]));
+                  },
+            icon: const Icon(Icons.add_rounded, size: 16),
+            label: const Text('إضافة', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+          ),
+        ),
+        const SizedBox(height: 12),
+        if (regions.isEmpty)
+          const Center(
+            child: Padding(
+              padding: EdgeInsets.symmetric(vertical: 20),
+              child: Text(
+                'لا توجد مناطق تمويه حالياً. اضغط «إضافة» لإخفاء أي جزء يظهر في الفيديو مباشرةً.',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: StudioColors.textMuted, fontSize: 12),
+              ),
+            ),
+          )
+        else
+          ...regions.map((r) {
+            void updateRegion(BlurRegion next) {
+              final list = _project.blurRegions
+                  .map((e) => e.id == r.id ? next : e)
+                  .toList();
+              _mutate(_project.copyWith(blurRegions: list), pushUndo: false);
+            }
+
+            return Container(
+              margin: const EdgeInsets.only(bottom: 10),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: StudioColors.card,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: StudioColors.border),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.blur_on_rounded, color: StudioColors.sky, size: 18),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          r.label,
+                          style: const TextStyle(
+                              color: StudioColors.textPrimary, fontWeight: FontWeight.w700, fontSize: 13),
+                        ),
+                      ),
+                      IconButton(
+                        visualDensity: VisualDensity.compact,
+                        icon: const Icon(Icons.delete_outline_rounded, color: StudioColors.rose, size: 18),
+                        onPressed: () {
+                          final next = _project.blurRegions.where((e) => e.id != r.id).toList();
+                          _mutate(_project.copyWith(blurRegions: next));
+                        },
+                      ),
+                    ],
+                  ),
+                  StudioSliderTile(
+                    label: 'أفقي (X)',
+                    valueLabel: '${(r.x * 100).round()}%',
+                    value: r.x,
+                    min: 0.0,
+                    max: 0.9,
+                    onChanged: (v) => updateRegion(r.copyWith(x: v)),
+                  ),
+                  StudioSliderTile(
+                    label: 'رأسي (Y)',
+                    valueLabel: '${(r.y * 100).round()}%',
+                    value: r.y,
+                    min: 0.0,
+                    max: 0.9,
+                    onChanged: (v) => updateRegion(r.copyWith(y: v)),
+                  ),
+                  StudioSliderTile(
+                    label: 'العرض',
+                    valueLabel: '${(r.width * 100).round()}%',
+                    value: r.width,
+                    min: 0.06,
+                    max: 0.95,
+                    accentColor: StudioColors.sky,
+                    onChanged: (v) => updateRegion(r.copyWith(width: v)),
+                  ),
+                  StudioSliderTile(
+                    label: 'الارتفاع',
+                    valueLabel: '${(r.height * 100).round()}%',
+                    value: r.height,
+                    min: 0.05,
+                    max: 0.65,
+                    accentColor: StudioColors.sky,
+                    onChanged: (v) => updateRegion(r.copyWith(height: v)),
+                  ),
+                  StudioSliderTile(
+                    label: 'قوة التمويه',
+                    valueLabel: '${(r.strength * 100).round()}%',
+                    value: r.strength,
+                    min: 0.25,
+                    max: 1.0,
+                    accentColor: StudioColors.amber,
+                    onChanged: (v) => updateRegion(r.copyWith(strength: v)),
+                  ),
+                ],
+              ),
+            );
+          }),
+      ],
+    );
+  }
+
+  // ===================== TAB 7: ARABIC SUBTITLES & SRT =====================
+  Widget _buildSubtitlesTab() {
+    final sub = _project.subtitles;
+    final sorted = [...sub.cues]..sort((a, b) => a.startMs.compareTo(b.startMs));
+
+    return ListView(
+      padding: const EdgeInsets.all(14),
+      children: [
+        StudioSectionHeader(
+          title: 'الترجمة والكابشن العربي (SRT)',
+          subtitle: 'استورد ملف .srt أو أضف سطوراً يدوياً مع حرق عربي RTL على الفيديو وتصدير ملف SRT',
+          trailing: Switch(
+            value: sub.enabled,
+            onChanged: (v) => _mutate(
+              _project.copyWith(subtitles: sub.copyWith(enabled: v)),
+              syncPlayer: false,
+            ),
+          ),
+        ),
+        const SizedBox(height: 10),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            FilledButton.icon(
+              style: FilledButton.styleFrom(
+                backgroundColor: StudioColors.primary,
+                foregroundColor: StudioColors.bg,
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+              ),
+              onPressed: () async {
+                final res = await NativeBridge.pickSrt();
+                if (res == null) return;
+                final parsed = SilenceEngine.parseSrt(res['content'] as String? ?? '');
+                if (parsed.isEmpty) {
+                  if (!mounted) return;
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('الملف لا يحتوي على سطور SRT صالحة')),
+                  );
+                  return;
+                }
+                _mutate(
+                  _project.copyWith(
+                    subtitles: sub.copyWith(enabled: true, cues: parsed),
+                  ),
+                  syncPlayer: false,
+                );
+                if (!mounted) return;
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text('تم استيراد ${parsed.length} سطر ترجمة بنجاح')),
+                );
+              },
+              icon: const Icon(Icons.upload_file_rounded, size: 17),
+              label: const Text('استيراد SRT', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+            ),
+            OutlinedButton.icon(
+              onPressed: _showAddSubtitleDialog,
+              icon: const Icon(Icons.add_comment_outlined, size: 16),
+              label: Text('إضافة عند ${SilenceEngine.formatTimestamp(_positionMs)}',
+                  style: const TextStyle(fontSize: 12)),
+            ),
+            if (sorted.isNotEmpty)
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: StudioColors.amber,
+                  side: BorderSide(color: StudioColors.amber.withValues(alpha: 0.6)),
+                ),
+                onPressed: () async {
+                  final mapped = SilenceEngine.mapCuesToEditedTimeline(_project);
+                  final srt = SilenceEngine.formatSrt(mapped.isNotEmpty ? mapped : sorted);
+                  await Clipboard.setData(ClipboardData(text: srt));
+                  await NativeBridge.saveSrtText(_project.title, srt);
+                  if (!mounted) return;
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('تم نسخ وتصدير ملف SRT داخل Documents/HessaCut')),
+                  );
+                },
+                icon: const Icon(Icons.save_alt_rounded, size: 16),
+                label: const Text('تصدير SRT', style: TextStyle(fontSize: 12)),
+              ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        _ToggleRow(
+          title: 'حرق الترجمة العربية على الفيديو أثناء التصدير',
+          value: sub.burnIn,
+          onChanged: (v) => _mutate(
+            _project.copyWith(subtitles: sub.copyWith(burnIn: v)),
+            syncPlayer: false,
+          ),
+        ),
+        StudioSliderTile(
+          label: 'حجم خط الترجمة',
+          valueLabel: '${(sub.fontSizeScale * 100).round()}%',
+          value: sub.fontSizeScale,
+          min: 0.75,
+          max: 1.45,
+          onChanged: (v) => _mutate(
+            _project.copyWith(subtitles: sub.copyWith(fontSizeScale: v)),
+            pushUndo: false,
+            syncPlayer: false,
+          ),
+        ),
+        const SizedBox(height: 6),
+        if (sorted.isEmpty)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 12),
+            child: Text(
+              'لا توجد سطور ترجمة بعد. استورد ملف .srt أو أضف سطوراً عند أي لحظة في الحصة.',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: StudioColors.textMuted, fontSize: 11.5),
+            ),
+          )
+        else
+          ...sorted.take(40).map((c) => Container(
+                margin: const EdgeInsets.only(bottom: 7),
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                decoration: BoxDecoration(
+                  color: StudioColors.card,
+                  borderRadius: BorderRadius.circular(11),
+                  border: Border.all(color: StudioColors.border),
+                ),
+                child: Row(
+                  children: [
+                    GestureDetector(
+                      onTap: () => _seekTo(c.startMs),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: StudioColors.sky.withValues(alpha: 0.16),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          SilenceEngine.formatTimestamp(c.startMs),
+                          style: const TextStyle(color: StudioColors.sky, fontSize: 10.5, fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        c.text,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(color: StudioColors.textPrimary, fontSize: 12),
+                      ),
+                    ),
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      icon: const Icon(Icons.close_rounded, color: StudioColors.rose, size: 17),
+                      onPressed: () {
+                        final next = sub.cues.where((e) => e.id != c.id).toList();
+                        _mutate(
+                          _project.copyWith(subtitles: sub.copyWith(cues: next)),
+                          syncPlayer: false,
+                        );
+                      },
+                    ),
+                  ],
+                ),
+              )),
+      ],
+    );
+  }
+
+  Future<void> _showAddSubtitleDialog() async {
+    final textCtrl = TextEditingController();
+    final durCtrl = TextEditingController(text: '4');
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: StudioColors.card,
+        title: Text('إضافة ترجمة عند ${SilenceEngine.formatTimestamp(_positionMs)}'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: textCtrl,
+              autofocus: true,
+              maxLines: 2,
+              decoration: const InputDecoration(labelText: 'نص الترجمة بالعربي'),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: durCtrl,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(labelText: 'مدة الظهور (بالثواني)'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('إضافة')),
+        ],
+      ),
+    );
+    if (ok == true && textCtrl.text.trim().isNotEmpty) {
+      final durSec = (int.tryParse(durCtrl.text.trim()) ?? 4).clamp(1, 20);
+      final cue = SubtitleCue(
+        id: 'cue_${DateTime.now().millisecondsSinceEpoch}',
+        startMs: _positionMs,
+        endMs: (_positionMs + durSec * 1000).clamp(0, _project.durationMs),
+        text: textCtrl.text.trim(),
+      );
+      _mutate(
+        _project.copyWith(
+          subtitles: _project.subtitles.copyWith(
+            enabled: true,
+            cues: [..._project.subtitles.cues, cue],
+          ),
+        ),
+        syncPlayer: false,
+      );
+    }
+  }
+
+  // ===================== TAB 9: SPEED, ASPECT RATIO, REELS & TRANSITIONS =====================
+  Widget _buildFormatSpeedTab() {
+    final finalMs = SilenceEngine.finalEditedDurationMs(_project);
+    return ListView(
+      padding: const EdgeInsets.all(14),
+      children: [
+        const StudioSectionHeader(
+          title: 'السرعة والأبعاد والانتقالات',
+          subtitle: 'عدّل سرعة الحصة مع الحفاظ على طبيعة الصوت، أو جهّزها كفيديو Reels / Shorts 9:16',
+        ),
+        const SizedBox(height: 12),
+
+        // Global Lecture Speed
+        Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: StudioColors.card,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: StudioColors.border),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.speed_rounded, color: StudioColors.primary, size: 18),
+                  const SizedBox(width: 6),
+                  const Expanded(
+                    child: Text('سرعة الحصة النهائية (مع نبرة صوت طبيعية)',
+                        style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+                  ),
+                  StudioPillBadge(
+                    label: SilenceEngine.formatArabicDuration(finalMs),
+                    color: StudioColors.emerald,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 7,
+                runSpacing: 7,
+                children: [0.85, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0].map((sp) {
+                  return PresetChipButton(
+                    label: '${sp}x',
+                    selected: (_project.playbackSpeed - sp).abs() < 0.02,
+                    onTap: () {
+                      setState(() => _speed = sp);
+                      _playerChannel?.invokeMethod('setSpeed', {'speed': sp});
+                      _mutate(_project.copyWith(playbackSpeed: sp), syncPlayer: false);
+                    },
+                  );
+                }).toList(),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 10),
+
+        // Aspect Ratio & Reels Crop
+        Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: StudioColors.card,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: StudioColors.border),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Row(
+                children: [
+                  Icon(Icons.aspect_ratio_rounded, color: StudioColors.sky, size: 18),
+                  SizedBox(width: 6),
+                  Text('أبعاد الفيديو (يوتيوب / Reels / تيك توك)',
+                      style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 7,
+                runSpacing: 7,
+                children: [
+                  ('original', 'الأصلية'),
+                  ('16:9', '16:9 يوتيوب'),
+                  ('9:16', '9:16 ريلز'),
+                  ('1:1', '1:1 مربع'),
+                ].map((e) {
+                  return PresetChipButton(
+                    label: e.$2,
+                    selected: _project.aspectRatio == e.$1,
+                    color: StudioColors.sky,
+                    onTap: () => _mutate(_project.copyWith(aspectRatio: e.$1), syncPlayer: false),
+                  );
+                }).toList(),
+              ),
+              if (_project.aspectRatio != 'original') ...[
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 7,
+                  children: [
+                    ('fit', 'احتواء كامل (Fit)'),
+                    ('crop', 'ملء وقص (Crop)'),
+                  ].map((e) {
+                    return PresetChipButton(
+                      label: e.$2,
+                      selected: _project.cropMode == e.$1,
+                      color: StudioColors.amber,
+                      onTap: () => _mutate(_project.copyWith(cropMode: e.$1), syncPlayer: false),
+                    );
+                  }).toList(),
+                ),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 10),
+
+        // Dip-to-Black Transition
+        Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: StudioColors.card,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: StudioColors.border),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Row(
+                children: [
+                  Icon(Icons.gradient_rounded, color: StudioColors.amber, size: 18),
+                  SizedBox(width: 6),
+                  Text('انتقال الدخول والخروج (Dip-to-Black)',
+                      style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 7,
+                children: [
+                  (0, 'بدون'),
+                  (500, '0.5 ث'),
+                  (900, '0.9 ث'),
+                  (1400, '1.4 ث'),
+                ].map((e) {
+                  return PresetChipButton(
+                    label: e.$2,
+                    selected: _project.dipToBlackMs == e.$1,
+                    color: StudioColors.amber,
+                    onTap: () => _mutate(_project.copyWith(dipToBlackMs: e.$1), syncPlayer: false),
+                  );
+                }).toList(),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  // ===================== TAB 8: INTRO / OUTRO / BRANDING =====================
   Widget _buildBrandingTab() {
     final b = _project.branding;
     return ListView(
@@ -2064,49 +2703,57 @@ class _EditorScreenState extends State<EditorScreen> {
 
   Widget _buildToolDock() {
     return Container(
-      height: 62,
+      height: 64,
       decoration: const BoxDecoration(
         color: StudioColors.bg,
         border: Border(top: BorderSide(color: StudioColors.border)),
       ),
-      child: Row(
-        children: List.generate(_tools.length, (i) {
-          final sel = i == _activeTool;
-          return Expanded(
-            child: InkWell(
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 6),
+        child: Row(
+          children: List.generate(_tools.length, (i) {
+            final sel = i == _activeTool;
+            return InkWell(
               onTap: () => setState(() => _activeTool = i),
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  AnimatedContainer(
-                    duration: const Duration(milliseconds: 160),
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
-                    decoration: BoxDecoration(
-                      color: sel
-                          ? StudioColors.primary.withValues(alpha: 0.16)
-                          : Colors.transparent,
-                      borderRadius: BorderRadius.circular(10),
+              borderRadius: BorderRadius.circular(10),
+              child: SizedBox(
+                width: 66,
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    AnimatedContainer(
+                      duration: const Duration(milliseconds: 160),
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: sel
+                            ? StudioColors.primary.withValues(alpha: 0.16)
+                            : Colors.transparent,
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Icon(
+                        _tools[i].$1,
+                        size: 20,
+                        color: sel ? StudioColors.primary : StudioColors.textSecondary,
+                      ),
                     ),
-                    child: Icon(
-                      _tools[i].$1,
-                      size: 20,
-                      color: sel ? StudioColors.primary : StudioColors.textSecondary,
+                    const SizedBox(height: 2),
+                    Text(
+                      _tools[i].$2,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: sel ? StudioColors.primary : StudioColors.textSecondary,
+                        fontSize: 10.5,
+                        fontWeight: sel ? FontWeight.w700 : FontWeight.w500,
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    _tools[i].$2,
-                    style: TextStyle(
-                      color: sel ? StudioColors.primary : StudioColors.textSecondary,
-                      fontSize: 10.5,
-                      fontWeight: sel ? FontWeight.w700 : FontWeight.w500,
-                    ),
-                  ),
-                ],
+                  ],
+                ),
               ),
-            ),
-          );
-        }),
+            );
+          }),
+        ),
       ),
     );
   }

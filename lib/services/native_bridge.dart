@@ -27,6 +27,30 @@ class NativeBridge {
     return Map<String, dynamic>.from(res);
   }
 
+  static Future<Map<String, dynamic>?> pickAudio() async {
+    final res = await _channel.invokeMethod<Map>('pickAudio');
+    if (res == null) return null;
+    return Map<String, dynamic>.from(res);
+  }
+
+  static Future<Map<String, dynamic>?> pickSrt() async {
+    final res = await _channel.invokeMethod<Map>('pickSrt');
+    if (res == null) return null;
+    return Map<String, dynamic>.from(res);
+  }
+
+  static Future<Map<String, dynamic>> getStorageInfo() async {
+    final res = await _channel.invokeMethod<Map>('getStorageInfo');
+    return Map<String, dynamic>.from(res ?? {});
+  }
+
+  static Future<String?> saveSrtText(String title, String content) async {
+    return _channel.invokeMethod<String>('saveSrtText', {
+      'title': title,
+      'content': content,
+    });
+  }
+
   static Future<Map<String, dynamic>> inspectVideo(String uri) async {
     final res = await _channel.invokeMethod<Map>('inspectVideo', {'uri': uri});
     return Map<String, dynamic>.from(res ?? {});

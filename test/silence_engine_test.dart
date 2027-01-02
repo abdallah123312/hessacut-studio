@@ -209,5 +209,95 @@ void main() {
       expect(SilenceEngine.parseTimestamp('12:90'), isNull);
       expect(SilenceEngine.parseTimestamp('abc'), isNull);
     });
+
+    test('consolidates fragmented keep segments to protect Media3 on long lectures', () {
+      final segs = List.generate(
+        350,
+        (i) => TimeRange(startMs: i * 5000, endMs: i * 5000 + 4000),
+      );
+      final consolidated = SilenceEngine.consolidateKeepSegments(segs, maxSegments: 220);
+      expect(consolidated.length, 220);
+      expect(consolidated.first.startMs, 0);
+      expect(consolidated.last.endMs, segs.last.endMs);
+    });
+
+    test('parses and formats Arabic SRT subtitles and maps after cuts and speed', () {
+      const sampleSrt = '''1
+00:00:01,000 --> 00:00:05,500
+أهلاً بيكم في حصة الفيزياء
+
+2
+00:01:02,000 --> 00:01:06,000
+النهارده هنشرح قانون أوم
+''';
+      final cues = SilenceEngine.parseSrt(sampleSrt);
+      expect(cues.length, 2);
+      expect(cues[0].text, 'أهلاً بيكم في حصة الفيزياء');
+      expect(cues[1].startMs, 62000);
+
+      final exported = SilenceEngine.formatSrt(cues);
+      expect(exported, contains('00:00:01,000 --> 00:00:05,500'));
+      expect(exported, contains('النهارده هنشرح قانون أوم'));
+
+      final proj = LectureProject(
+        id: 'p_sub',
+        title: 'اختبار سرعة وترجمة',
+        videoUri: 'content://v/1',
+        displayName: 'v.mp4',
+        durationMs: 300000,
+        width: 1920,
+        height: 1080,
+        sizeBytes: 10000000,
+        branding: const BrandingSettings(
+          autoIntroEnabled: false,
+          autoOutroEnabled: false,
+        ),
+        playbackSpeed: 2.0,
+        silence: const SilenceSettings(
+          enabled: true,
+          intervals: [SilenceInterval(startMs: 30000, endMs: 60000)], // 30s cut
+        ),
+        subtitles: SubtitleSettings(enabled: true, cues: cues),
+        updatedAtMs: 0,
+      );
+
+      // 62000ms - 30000ms cut = 32000ms / 2.0 speed = 16000ms
+      final mapped = SilenceEngine.mapCuesToEditedTimeline(proj);
+      expect(mapped.length, 2);
+      expect(mapped[1].startMs, 16000);
+      expect(mapped[1].endMs, 18000);
+      // Total: (300000 - 30000) / 2 = 135000ms
+      expect(SilenceEngine.finalEditedDurationMs(proj), 135000);
+    });
+
+    test('v1.1 LectureProject JSON round-trip preserves blur, music, speed, ratio, and fade', () {
+      const p = LectureProject(
+        id: 'p11',
+        title: 'مراجعة نهائية',
+        videoUri: 'content://v/11',
+        displayName: 'rev.mp4',
+        durationMs: 3600000,
+        width: 1920,
+        height: 1080,
+        sizeBytes: 500000000,
+        playbackSpeed: 1.25,
+        aspectRatio: '9:16',
+        cropMode: 'crop',
+        dipToBlackMs: 900,
+        blurRegions: [BlurRegion(id: 'b1', x: 0.1, y: 0.2, width: 0.3, height: 0.15, strength: 0.9)],
+        music: MusicSettings(enabled: true, audioUri: 'content://a/1', volume: 0.2, duckingStrength: 0.8),
+        audio: AudioSettings(adaptiveDenoiseEnabled: true, adaptiveDenoiseStrength: 0.7),
+        updatedAtMs: 1,
+      );
+      final back = LectureProject.fromJson(p.toJson());
+      expect(back.playbackSpeed, closeTo(1.25, 0.001));
+      expect(back.aspectRatio, '9:16');
+      expect(back.cropMode, 'crop');
+      expect(back.dipToBlackMs, 900);
+      expect(back.blurRegions.length, 1);
+      expect(back.music.enabled, isTrue);
+      expect(back.music.duckingStrength, closeTo(0.8, 0.001));
+      expect(back.audio.adaptiveDenoiseStrength, closeTo(0.7, 0.001));
+    });
   });
 }

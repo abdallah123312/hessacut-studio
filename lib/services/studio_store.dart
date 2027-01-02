@@ -341,7 +341,7 @@ class StudioStore extends ChangeNotifier {
     _activeExportProject = project;
     final hasAnyCut = (project.silence.enabled && project.silence.intervals.isNotEmpty) ||
         project.hasManualEdits;
-    final keeps = SilenceEngine.buildKeepSegments(
+    final rawKeeps = SilenceEngine.buildKeepSegments(
       durationMs: project.durationMs,
       silences: project.silence.intervals,
       silenceTrimEnabled: project.silence.enabled,
@@ -350,7 +350,12 @@ class StudioStore extends ChangeNotifier {
       trimEndMs: project.trimEndMs,
       manualCuts: project.manualCuts,
     );
+    final keeps = SilenceEngine.consolidateKeepSegments(rawKeeps, maxSegments: 220);
     final chaptersText = SilenceEngine.formatYouTubeChapters(project);
+    final mappedCues = project.subtitles.enabled
+        ? SilenceEngine.mapCuesToEditedTimeline(project)
+        : const <SubtitleCue>[];
+    final srtText = mappedCues.isNotEmpty ? SilenceEngine.formatSrt(mappedCues) : '';
 
     final payload = {
       'videoUri': project.videoUri,
@@ -362,11 +367,24 @@ class StudioStore extends ChangeNotifier {
       'targetHeight': project.exportSettings.targetHeight,
       'videoBitrate':
           project.exportSettings.bitrateFor(project.width, project.height),
+      'aspectRatio': project.aspectRatio,
+      'cropMode': project.cropMode,
+      'playbackSpeed': project.playbackSpeed,
+      'dipToBlackMs': project.dipToBlackMs,
       'keepSegments': hasAnyCut ? keeps.map((e) => e.toJson()).toList() : [],
       'color': project.color.toJson(),
       'audio': project.audio.toJson(),
       'branding': project.branding.toJson(),
+      'blurRegions': project.blurRegions.map((e) => e.toJson()).toList(),
+      'music': project.music.toJson(),
+      'subtitles': {
+        'enabled': project.subtitles.enabled,
+        'burnIn': project.subtitles.burnIn,
+        'fontSizeScale': project.subtitles.fontSizeScale,
+        'cues': mappedCues.map((e) => e.toJson()).toList(),
+      },
       'chaptersText': chaptersText,
+      'srtText': srtText,
     };
 
     exportState = const ExportJobState(

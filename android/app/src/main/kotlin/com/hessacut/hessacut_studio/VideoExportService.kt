@@ -15,10 +15,12 @@ import android.os.Looper
 import android.os.PowerManager
 import androidx.annotation.OptIn
 import androidx.core.app.NotificationCompat
+import androidx.media3.common.C
 import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.audio.SpeedProvider
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.EditedMediaItem
@@ -32,6 +34,7 @@ import com.google.common.collect.ImmutableList
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import kotlin.math.abs
 
 @OptIn(UnstableApi::class)
 class VideoExportService : Service() {
@@ -77,8 +80,10 @@ class VideoExportService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var progressRunnable: Runnable? = null
     private var currentOutputFile: File? = null
+    private var currentMusicPcmFile: File? = null
     private var currentTitle: String = "حصة ممنتجة"
     private var currentChaptersText: String = ""
+    private var currentSrtText: String = ""
     private var originalDurationMs: Long = 0L
     private var estimatedFinalDurationMs: Long = 0L
     private var exportStartMs: Long = 0L
@@ -130,61 +135,126 @@ class VideoExportService : Service() {
                 val videoUri = Uri.parse(videoUriStr)
                 currentTitle = root.optString("title", "حصة ممنتجة").ifBlank { "حصة ممنتجة" }
                 currentChaptersText = root.optString("chaptersText", "")
+                currentSrtText = root.optString("srtText", "")
                 originalDurationMs = root.optLong("originalDurationMs", 0L)
                 val srcWidth = root.optInt("videoWidth", 1280).coerceAtLeast(360)
                 val srcHeight = root.optInt("videoHeight", 720).coerceAtLeast(360)
-                val isPortrait = srcHeight > srcWidth
+                val sampleRate = root.optInt("sampleRate", 48000).coerceIn(8000, 48000)
 
                 val targetHeight = root.optInt("targetHeight", 0) // 0 = original, 720, 1080
-                val videoBitrate = root.optInt("videoBitrate", 0) // optional bps
-                val outDims = computeTargetDimensions(srcWidth, srcHeight, targetHeight, isPortrait)
+                val videoBitrate = root.optInt("videoBitrate", 0)
+                val aspectRatio = root.optString("aspectRatio", "original")
+                val cropMode = root.optString("cropMode", "fit")
+                val playbackSpeed = root.optDouble("playbackSpeed", 1.0).toFloat().coerceIn(0.5f, 2.5f)
+                val dipToBlackMs = root.optLong("dipToBlackMs", 0L).coerceIn(0L, 2000L)
+
+                val outDims = computeTargetDimensions(srcWidth, srcHeight, targetHeight, aspectRatio)
+                val shouldScale = targetHeight > 0 || aspectRatio != "original"
 
                 val colorConfig = ColorEnhanceConfig.fromMap(root.optJSONObject("color")?.toMap())
                 val audioConfig = AudioEnhanceConfig.fromMap(root.optJSONObject("audio")?.toMap())
                 val brandingConfig = BrandingConfig.fromMap(root.optJSONObject("branding")?.toMap())
+                val blurRegions = BlurRegionConfig.fromList(root.optJSONArray("blurRegions")?.toList())
+
+                val subsObj = root.optJSONObject("subtitles")
+                val burnSubs = subsObj != null && subsObj.optBoolean("enabled", false) && subsObj.optBoolean("burnIn", true)
+                val subScale = subsObj?.optDouble("fontSizeScale", 1.0)?.toFloat() ?: 1.0f
+                val subCues = if (burnSubs) SubtitleCueConfig.fromList(subsObj?.optJSONArray("cues")?.toList()) else emptyList()
 
                 val keepSegments = parseSegments(root.optJSONArray("keepSegments"))
-                estimatedFinalDurationMs = if (keepSegments.isNotEmpty()) {
+                val mainPreSpeedMs = if (keepSegments.isNotEmpty()) {
                     keepSegments.sumOf { (it.second - it.first).coerceAtLeast(0L) }
                 } else {
                     originalDurationMs
                 }
-
-                // Step 1: Prepare optional generated intro/outro cards
-                emitAndNotify("جاري تجهيز الهوية البصرية والإنترو...", 5, nm)
+                val mainPostSpeedMs = (mainPreSpeedMs / playbackSpeed).toLong().coerceAtLeast(100L)
+                estimatedFinalDurationMs = mainPostSpeedMs
 
                 val exportCacheDir = File(cacheDir, "exports").apply { mkdirs() }
                 val tempOut = File(exportCacheDir, "hessacut_${System.currentTimeMillis()}.mp4")
                 currentOutputFile = tempOut
 
+                // Optional background music decoding (streaming PCM16 file)
+                val musicObj = root.optJSONObject("music")
+                val musicEnabled = musicObj != null && musicObj.optBoolean("enabled", false)
+                val musicUriStr = musicObj?.optString("audioUri", "").orEmpty()
+                val musicVolume = if (musicEnabled) musicObj?.optDouble("volume", 0.22) ?: 0.22 else 0.0
+                val musicDucking = musicObj?.optDouble("duckingStrength", 0.72) ?: 0.72
+                var decodedMusic: File? = null
+                if (musicEnabled && musicUriStr.isNotBlank() && musicVolume > 0.005) {
+                    emitAndNotify("جاري تجهيز الخلفية الصوتية (Auto-Ducking)...", 4, nm)
+                    try {
+                        val pcmFile = File(exportCacheDir, "bgm_${System.currentTimeMillis()}.pcm")
+                        decodedMusic = BackgroundMusicDecoder.decodeToMonoPcm16(
+                            this, Uri.parse(musicUriStr), sampleRate, pcmFile
+                        )
+                        currentMusicPcmFile = decodedMusic
+                    } catch (_: Exception) {
+                        decodedMusic = null
+                    }
+                }
+
+                emitAndNotify("جاري تجهيز الهوية البصرية والإنترو...", 7, nm)
+
                 val sequenceItems = mutableListOf<EditedMediaItem>()
-                val colorEffects = LectureEffects.buildColorEffects(colorConfig)
+                val colorEffects = LectureEffects.buildColorEffects(
+                    cfg = colorConfig,
+                    blurRegions = blurRegions,
+                    dipToBlackMs = dipToBlackMs,
+                    totalDurationMs = mainPostSpeedMs,
+                )
                 val presentationEffect = LectureEffects.buildPresentationEffect(
-                    outDims.first, outDims.second, targetHeight > 0
+                    outDims.first, outDims.second, shouldScale, cropMode
                 )
                 val overlayEffect = OverlayBuilder.buildOverlayEffect(
-                    this, brandingConfig, outDims.first, outDims.second, forPreview = false
+                    context = this,
+                    cfg = brandingConfig,
+                    videoWidth = outDims.first,
+                    videoHeight = outDims.second,
+                    forPreview = false,
+                    subtitles = subCues,
+                    subtitleScale = subScale,
                 )
 
+                val mainAudioProcessors = mutableListOf<AudioProcessor>()
                 val mainVideoEffects = mutableListOf<Effect>()
+
                 if (presentationEffect != null) mainVideoEffects.add(presentationEffect)
                 mainVideoEffects.addAll(colorEffects)
                 if (overlayEffect != null) mainVideoEffects.add(overlayEffect)
 
+                // Speed change (preserves natural pitch!)
+                if (abs(playbackSpeed - 1.0f) > 0.02f) {
+                    val speedProvider = object : SpeedProvider {
+                        override fun getSpeed(timeUs: Long): Float = playbackSpeed
+                        override fun getNextSpeedChangeTimeUs(timeUs: Long): Long = C.TIME_UNSET
+                    }
+                    val speedPair = Effects.createExperimentalSpeedChangingEffect(speedProvider)
+                    mainAudioProcessors.add(speedPair.first)
+                    mainVideoEffects.add(speedPair.second)
+                }
+
+                if (LectureAudioProcessor.hasAnyAudioEffect(audioConfig, decodedMusic != null)) {
+                    mainAudioProcessors.add(
+                        LectureAudioProcessor(
+                            config = audioConfig,
+                            totalDurationMs = mainPostSpeedMs,
+                            musicPcmFile = decodedMusic,
+                            musicVolume = musicVolume,
+                            musicDuckingStrength = musicDucking,
+                        )
+                    )
+                }
+
                 val cardVideoEffects = mutableListOf<Effect>()
                 if (presentationEffect != null) cardVideoEffects.add(presentationEffect)
 
-                val audioProcessors: List<AudioProcessor> = if (LectureAudioProcessor.hasAnyAudioEffect(audioConfig)) {
-                    listOf(LectureAudioProcessor(audioConfig, estimatedFinalDurationMs))
-                } else {
-                    emptyList()
-                }
                 val mainEffects = Effects(
-                    ImmutableList.copyOf(audioProcessors),
+                    ImmutableList.copyOf(mainAudioProcessors),
                     ImmutableList.copyOf(mainVideoEffects),
                 )
 
-                // Optional Intro (custom clip takes priority over auto-generated card)
+                // Optional Intro
                 val introClipUri = brandingConfig.introClipUri
                 if (!introClipUri.isNullOrBlank()) {
                     val introItem = MediaItem.fromUri(Uri.parse(introClipUri))
@@ -210,7 +280,7 @@ class VideoExportService : Service() {
                     estimatedFinalDurationMs += durMs
                 }
 
-                // Main Lesson (full video OR silence-cut segments)
+                // Main Lesson (full video OR consolidated cut/trim segments)
                 if (keepSegments.isEmpty()) {
                     sequenceItems.add(
                         EditedMediaItem.Builder(MediaItem.fromUri(videoUri))
@@ -274,7 +344,6 @@ class VideoExportService : Service() {
                     .experimentalSetForceAudioTrack(!hasOnlyVideo)
                     .build()
 
-                // Launch Media3 Transformer on main thread (required by Media3)
                 mainHandler.post {
                     try {
                         val tBuilder = Transformer.Builder(this@VideoExportService)
@@ -354,6 +423,7 @@ class VideoExportService : Service() {
             try {
                 val saved = StorageRepository.saveVideoToGallery(this, tempFile, currentTitle)
                 val chaptersUri = StorageRepository.saveChaptersText(this, currentTitle, currentChaptersText)
+                val srtUri = StorageRepository.saveSrtText(this, currentTitle, currentSrtText)
                 val elapsedSec = ((System.currentTimeMillis() - exportStartMs) / 1000L).coerceAtLeast(1L)
 
                 emitEvent(
@@ -364,6 +434,7 @@ class VideoExportService : Service() {
                         "folder" to saved["folder"],
                         "sizeBytes" to saved["sizeBytes"],
                         "chaptersUri" to chaptersUri,
+                        "srtUri" to srtUri,
                         "durationMs" to (exportResult.durationMs.takeIf { it > 0 } ?: estimatedFinalDurationMs),
                         "originalDurationMs" to originalDurationMs,
                         "elapsedSeconds" to elapsedSec,
@@ -401,7 +472,7 @@ class VideoExportService : Service() {
                     } else -1L
                     val stage = when {
                         pct < 12 -> "تجهيز الإنترو والمقاطع..."
-                        pct < 85 -> "معالجة الفيديو والصوت والألوان ($pct%)"
+                        pct < 85 -> "معالجة الفيديو والصوت والتمويه والترجمة ($pct%)"
                         else -> "دمج المخرجات النهائية ($pct%)"
                     }
                     nm.notify(NOTIFICATION_ID, buildNotification(stage, pct))
@@ -430,10 +501,7 @@ class VideoExportService : Service() {
         isCancelled = true
         stopProgressPolling()
         mainHandler.post {
-            try {
-                transformer?.cancel()
-            } catch (_: Exception) {
-            }
+            try { transformer?.cancel() } catch (_: Exception) {}
             cleanupTempFiles()
             emitEvent(mapOf("type" to "exportCancelled"))
             finishService()
@@ -443,13 +511,13 @@ class VideoExportService : Service() {
     private fun cleanupTempFiles() {
         try {
             currentOutputFile?.delete()
+            currentMusicPcmFile?.delete()
             File(cacheDir, "exports").listFiles()?.forEach { f ->
-                if (f.name.startsWith("intro_card_") || f.name.startsWith("outro_card_")) {
+                if (f.name.startsWith("intro_card_") || f.name.startsWith("outro_card_") || f.name.startsWith("bgm_")) {
                     f.delete()
                 }
             }
-        } catch (_: Exception) {
-        }
+        } catch (_: Exception) {}
     }
 
     private fun emitAndNotify(stage: String, pct: Int, nm: NotificationManager) {
@@ -487,17 +555,15 @@ class VideoExportService : Service() {
         try {
             val pm = getSystemService(PowerManager::class.java)
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HessaCut::ExportWakeLock").apply {
-                acquire(3 * 60 * 60 * 1000L) // up to 3 hours for long lectures
+                acquire(3 * 60 * 60 * 1000L)
             }
-        } catch (_: Exception) {
-        }
+        } catch (_: Exception) {}
     }
 
     private fun releaseWakeLock() {
         try {
             if (wakeLock?.isHeld == true) wakeLock?.release()
-        } catch (_: Exception) {
-        }
+        } catch (_: Exception) {}
         wakeLock = null
     }
 
@@ -567,17 +633,42 @@ class VideoExportService : Service() {
         return list
     }
 
-    private fun computeTargetDimensions(srcW: Int, srcH: Int, targetHeight: Int, isPortrait: Boolean): Pair<Int, Int> {
-        if (targetHeight <= 0) return ensureEven(srcW) to ensureEven(srcH)
-        val aspect = srcW.toDouble() / srcH.toDouble()
-        return if (isPortrait) {
-            val w = ensureEven(targetHeight)
-            val h = ensureEven((w / aspect).toInt())
-            w to h
-        } else {
-            val h = ensureEven(targetHeight)
-            val w = ensureEven((h * aspect).toInt())
-            w to h
+    private fun computeTargetDimensions(
+        srcW: Int,
+        srcH: Int,
+        targetHeight: Int,
+        aspectRatio: String,
+    ): Pair<Int, Int> {
+        val baseSize = if (targetHeight > 0) targetHeight else minOf(srcW, srcH).coerceIn(480, 1080)
+        return when (aspectRatio) {
+            "9:16" -> {
+                val w = ensureEven(if (targetHeight >= 1080) 1080 else 720)
+                val h = ensureEven((w * 16) / 9)
+                w to h
+            }
+            "16:9" -> {
+                val h = ensureEven(if (targetHeight >= 1080) 1080 else 720)
+                val w = ensureEven((h * 16) / 9)
+                w to h
+            }
+            "1:1" -> {
+                val s = ensureEven(baseSize.coerceIn(720, 1080))
+                s to s
+            }
+            else -> {
+                if (targetHeight <= 0) return ensureEven(srcW) to ensureEven(srcH)
+                val isPortrait = srcH > srcW
+                val aspect = srcW.toDouble() / srcH.toDouble()
+                if (isPortrait) {
+                    val w = ensureEven(targetHeight)
+                    val h = ensureEven((w / aspect).toInt())
+                    w to h
+                } else {
+                    val h = ensureEven(targetHeight)
+                    val w = ensureEven((h * aspect).toInt())
+                    w to h
+                }
+            }
         }
     }
 
@@ -590,8 +681,30 @@ class VideoExportService : Service() {
         while (keys.hasNext()) {
             val k = keys.next()
             val v = opt(k)
-            map[k] = if (v == JSONObject.NULL) null else v
+            map[k] = when (v) {
+                JSONObject.NULL -> null
+                is JSONObject -> v.toMap()
+                is JSONArray -> v.toList()
+                else -> v
+            }
         }
         return map
+    }
+
+    private fun JSONArray?.toList(): List<Any?> {
+        if (this == null) return emptyList()
+        val list = mutableListOf<Any?>()
+        for (i in 0 until length()) {
+            val v = opt(i)
+            list.add(
+                when (v) {
+                    JSONObject.NULL -> null
+                    is JSONObject -> v.toMap()
+                    is JSONArray -> v.toList()
+                    else -> v
+                }
+            )
+        }
+        return list
     }
 }

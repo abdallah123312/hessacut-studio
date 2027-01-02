@@ -57,6 +57,7 @@ class LecturePreviewPlatformView(
     private var showOriginal = false
     private var lastColorConfig = ColorEnhanceConfig()
     private var lastBrandingConfig = BrandingConfig()
+    private var lastBlurRegions: List<BlurRegionConfig> = emptyList()
 
     private val tickRunnable = object : Runnable {
         override fun run() {
@@ -147,7 +148,12 @@ class LecturePreviewPlatformView(
                 return
             }
             val effects = mutableListOf<Effect>()
-            effects.addAll(LectureEffects.buildColorEffects(lastColorConfig))
+            effects.addAll(
+                LectureEffects.buildColorEffects(
+                    cfg = lastColorConfig,
+                    blurRegions = lastBlurRegions,
+                )
+            )
             OverlayBuilder.buildOverlayEffect(
                 context, lastBrandingConfig, videoWidth, videoHeight, forPreview = true
             )?.let { effects.add(it) }
@@ -196,10 +202,12 @@ class LecturePreviewPlatformView(
                 val audioMap = call.argument<Map<String, Any?>>("audio")
                 @Suppress("UNCHECKED_CAST")
                 val brandingMap = call.argument<Map<String, Any?>>("branding")
+                val blurList = call.argument<List<*>>("blurRegions")
                 showOriginal = call.argument<Boolean>("showOriginal") ?: false
 
                 lastColorConfig = ColorEnhanceConfig.fromMap(colorMap)
                 lastBrandingConfig = BrandingConfig.fromMap(brandingMap)
+                lastBlurRegions = BlurRegionConfig.fromList(blurList)
 
                 val audioCfg = AudioEnhanceConfig.fromMap(audioMap)
                 liveAudioProcessor.config = if (showOriginal) {

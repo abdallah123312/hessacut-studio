@@ -80,6 +80,29 @@ data class BrandingConfig(
     }
 }
 
+data class SubtitleCueConfig(
+    val startMs: Long,
+    val endMs: Long,
+    val text: String,
+) {
+    companion object {
+        fun fromList(list: List<*>?): List<SubtitleCueConfig> {
+            if (list == null) return emptyList()
+            val out = mutableListOf<SubtitleCueConfig>()
+            for (item in list) {
+                val map = item as? Map<*, *> ?: continue
+                val start = (map["startMs"] as? Number)?.toLong() ?: continue
+                val end = (map["endMs"] as? Number)?.toLong() ?: continue
+                val text = (map["text"] as? String)?.trim().orEmpty()
+                if (end > start && text.isNotEmpty()) {
+                    out.add(SubtitleCueConfig(start, end, text))
+                }
+            }
+            return out.sortedBy { it.startMs }
+        }
+    }
+}
+
 @OptIn(UnstableApi::class)
 object OverlayBuilder {
 
@@ -339,6 +362,8 @@ object OverlayBuilder {
         videoWidth: Int,
         videoHeight: Int,
         forPreview: Boolean = false,
+        subtitles: List<SubtitleCueConfig> = emptyList(),
+        subtitleScale: Float = 1.0f,
     ): OverlayEffect? {
         val overlays = mutableListOf<TextureOverlay>()
 
@@ -398,11 +423,97 @@ object OverlayBuilder {
             }
         }
 
+        // 3. Burn-in Arabic RTL Subtitles
+        if (subtitles.isNotEmpty() && !forPreview) {
+            val safeW = videoWidth.coerceAtLeast(640)
+            val safeH = videoHeight.coerceAtLeast(360)
+            val subSettings = OverlaySettings.Builder()
+                .setAlphaScale(0.98f)
+                .setBackgroundFrameAnchor(0f, -0.84f)
+                .setOverlayFrameAnchor(0f, -1f)
+                .build()
+            val hiddenSettings = OverlaySettings.Builder().setAlphaScale(0f).build()
+            overlays.add(object : BitmapOverlay() {
+                private val emptyBmp = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
+                private var cachedCueIndex = -1
+                private var cachedBmp: Bitmap? = null
+
+                private fun findCueIndex(timeMs: Long): Int {
+                    var lo = 0
+                    var hi = subtitles.size - 1
+                    while (lo <= hi) {
+                        val mid = (lo + hi) ushr 1
+                        val c = subtitles[mid]
+                        when {
+                            timeMs < c.startMs -> hi = mid - 1
+                            timeMs > c.endMs -> lo = mid + 1
+                            else -> return mid
+                        }
+                    }
+                    return -1
+                }
+
+                override fun getBitmap(presentationTimeUs: Long): Bitmap {
+                    val idx = findCueIndex((presentationTimeUs / 1000L).coerceAtLeast(0L))
+                    if (idx < 0) return emptyBmp
+                    if (idx != cachedCueIndex || cachedBmp == null) {
+                        cachedBmp?.recycle()
+                        cachedBmp = renderSubtitleBitmap(subtitles[idx].text, safeW, safeH, subtitleScale)
+                        cachedCueIndex = idx
+                    }
+                    return cachedBmp ?: emptyBmp
+                }
+
+                override fun getOverlaySettings(presentationTimeUs: Long): OverlaySettings {
+                    val idx = findCueIndex((presentationTimeUs / 1000L).coerceAtLeast(0L))
+                    return if (idx >= 0) subSettings else hiddenSettings
+                }
+            })
+        }
+
         return if (overlays.isNotEmpty()) {
             OverlayEffect(ImmutableList.copyOf(overlays))
         } else {
             null
         }
+    }
+
+    private fun renderSubtitleBitmap(text: String, videoWidth: Int, videoHeight: Int, scale: Float): Bitmap {
+        val unit = minOf(videoWidth, videoHeight).toFloat()
+        val fontSize = (unit * 0.044f * scale.coerceIn(0.7f, 1.5f)).coerceIn(22f, 76f)
+        val maxTextW = (videoWidth * 0.84f).toInt().coerceAtLeast(240)
+        val tp = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = fontSize
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            setShadowLayer(4f, 0f, 2f, Color.argb(180, 0, 0, 0))
+        }
+        val layout = StaticLayout.Builder.obtain(text, 0, text.length, tp, maxTextW)
+            .setAlignment(Layout.Alignment.ALIGN_CENTER)
+            .setTextDirection(TextDirectionHeuristics.RTL)
+            .setLineSpacing(0f, 1.18f)
+            .setMaxLines(3)
+            .build()
+
+        var maxLineW = 0f
+        for (i in 0 until layout.lineCount) {
+            maxLineW = maxOf(maxLineW, layout.getLineWidth(i))
+        }
+        val padH = (fontSize * 0.72f).toInt().coerceAtLeast(18)
+        val padV = (fontSize * 0.38f).toInt().coerceAtLeast(10)
+        val bmpW = (maxLineW.toInt() + padH * 2).coerceIn(120, videoWidth)
+        val bmpH = (layout.height + padV * 2).coerceIn(48, (videoHeight * 0.35f).toInt().coerceAtLeast(80))
+        val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(188, 8, 12, 20)
+        }
+        canvas.drawRoundRect(RectF(0f, 0f, bmpW.toFloat(), bmpH.toFloat()), padV * 1.1f, padV * 1.1f, bgPaint)
+        canvas.save()
+        canvas.translate(((bmpW - maxTextW) / 2f), padV.toFloat())
+        layout.draw(canvas)
+        canvas.restore()
+        return bmp
     }
 
     private fun renderLowerThirdBitmap(cfg: BrandingConfig, targetVideoWidth: Int): Bitmap {

@@ -5,21 +5,20 @@ import androidx.media3.common.C
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.BaseAudioProcessor
 import androidx.media3.common.util.UnstableApi
+import java.io.File
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.exp
-import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.pow
-import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.math.tanh
 
 /**
- * Configuration for real-time vocal cleanup & loudness leveling during both
- * live preview (ExoPlayer) and final export (Media3 Transformer).
+ * Configuration for real-time vocal cleanup, adaptive denoise, loudness leveling,
+ * and optional looping background music with automatic speech ducking.
  */
 data class AudioEnhanceConfig(
     val enabled: Boolean = false,
@@ -31,6 +30,8 @@ data class AudioEnhanceConfig(
     val vocalClarityAmount: Double = 0.5, // 0.0 .. 1.0
     val compressorEnabled: Boolean = true,
     val compressorStrength: Double = 0.6, // 0.0 .. 1.0
+    val adaptiveDenoiseEnabled: Boolean = true,
+    val adaptiveDenoiseStrength: Double = 0.45, // 0.0 .. 1.0
     val gainDb: Double = 0.0, // -6 .. +12 dB
     val fadeInMs: Long = 0L,
     val fadeOutMs: Long = 0L,
@@ -48,6 +49,8 @@ data class AudioEnhanceConfig(
                 vocalClarityAmount = (map["vocalClarityAmount"] as? Number)?.toDouble() ?: 0.5,
                 compressorEnabled = map["compressorEnabled"] as? Boolean ?: true,
                 compressorStrength = (map["compressorStrength"] as? Number)?.toDouble() ?: 0.6,
+                adaptiveDenoiseEnabled = map["adaptiveDenoiseEnabled"] as? Boolean ?: true,
+                adaptiveDenoiseStrength = (map["adaptiveDenoiseStrength"] as? Number)?.toDouble() ?: 0.45,
                 gainDb = (map["gainDb"] as? Number)?.toDouble() ?: 0.0,
                 fadeInMs = (map["fadeInMs"] as? Number)?.toLong() ?: 0L,
                 fadeOutMs = (map["fadeOutMs"] as? Number)?.toLong() ?: 0L,
@@ -59,15 +62,20 @@ data class AudioEnhanceConfig(
 /**
  * Streaming PCM 16-bit audio DSP chain optimized for long Arabic lecture recordings:
  * 1. First-order high-pass filter (removes AC hum, fan rumble, desk thuds)
- * 2. Gentle vocal presence enhancer (lifts speech intelligibility ~2.8kHz)
- * 3. Smooth noise gate (attenuates hiss during quiet pauses without clipping words)
- * 4. Soft-knee RMS compressor + auto-leveler (balances quiet & loud explanations)
- * 5. Master gain + soft-clip brickwall limiter (prevents digital distortion)
+ * 2. Adaptive noise-floor tracker & 3-band hiss/rumble expander (cuts fan/mic hiss)
+ * 3. Gentle vocal presence enhancer (lifts speech intelligibility ~2.6kHz)
+ * 4. Smooth noise gate (attenuates background room tone during pauses)
+ * 5. Soft-knee RMS compressor + auto-leveler (balances quiet & loud explanations)
+ * 6. Optional looping background music mixer with automatic speech ducking
+ * 7. Master gain + soft-clip brickwall limiter (prevents digital distortion)
  */
 @OptIn(UnstableApi::class)
 class LectureAudioProcessor(
     @Volatile var config: AudioEnhanceConfig = AudioEnhanceConfig(),
     private val totalDurationMs: Long = 0L,
+    private val musicPcmFile: File? = null,
+    private val musicVolume: Double = 0.0,
+    private val musicDuckingStrength: Double = 0.72,
 ) : BaseAudioProcessor() {
 
     private var sampleRate = 48000
@@ -77,14 +85,24 @@ class LectureAudioProcessor(
     private var hpPrevX = DoubleArray(8)
     private var hpPrevY = DoubleArray(8)
 
-    // Vocal clarity (simple high-shelf / presence state via 1-pole split)
+    // Band-split states (~240 Hz low, ~2600 Hz mid, ~4800 Hz hiss)
     private var lpLowState = DoubleArray(8)
     private var lpMidState = DoubleArray(8)
+    private var lpAirState = DoubleArray(8)
 
-    // Envelope followers
+    // Adaptive noise floor & ducking envelopes
+    private var noiseFloorRms = 0.008
+    private var denoiseGain = 1.0
     private var gateEnv = 1.0
     private var compRmsSq = 0.0
     private var compGain = 1.0
+    private var musicDuckEnv = 1.0
+
+    // Streaming music reader (zero RAM bloat)
+    private var musicRaf: RandomAccessFile? = null
+    private var musicChunk = ByteArray(8192)
+    private var musicChunkLen = 0
+    private var musicChunkPos = 0
 
     private var processedFrames = 0L
 
@@ -95,6 +113,7 @@ class LectureAudioProcessor(
         sampleRate = inputAudioFormat.sampleRate.coerceAtLeast(8000)
         channelCount = inputAudioFormat.channelCount.coerceIn(1, 8)
         resetState()
+        openMusicIfNeeded()
         return inputAudioFormat
     }
 
@@ -104,6 +123,7 @@ class LectureAudioProcessor(
 
     override fun onReset() {
         resetState()
+        closeMusic()
     }
 
     private fun resetState() {
@@ -111,10 +131,50 @@ class LectureAudioProcessor(
         hpPrevY = DoubleArray(channelCount)
         lpLowState = DoubleArray(channelCount)
         lpMidState = DoubleArray(channelCount)
+        lpAirState = DoubleArray(channelCount)
+        noiseFloorRms = 0.008
+        denoiseGain = 1.0
         gateEnv = 1.0
         compRmsSq = 0.0
         compGain = 1.0
+        musicDuckEnv = 1.0
         processedFrames = 0L
+    }
+
+    private fun openMusicIfNeeded() {
+        closeMusic()
+        if (musicVolume > 0.005 && musicPcmFile != null && musicPcmFile.exists() && musicPcmFile.length() > 4) {
+            try {
+                musicRaf = RandomAccessFile(musicPcmFile, "r")
+                musicChunkLen = 0
+                musicChunkPos = 0
+            } catch (_: Exception) {
+                musicRaf = null
+            }
+        }
+    }
+
+    private fun closeMusic() {
+        try { musicRaf?.close() } catch (_: Exception) {}
+        musicRaf = null
+    }
+
+    private fun nextMusicSample(): Double {
+        val raf = musicRaf ?: return 0.0
+        if (musicChunkPos + 1 >= musicChunkLen) {
+            var n = raf.read(musicChunk)
+            if (n <= 1) {
+                raf.seek(0L)
+                n = raf.read(musicChunk)
+            }
+            if (n <= 1) return 0.0
+            musicChunkLen = n
+            musicChunkPos = 0
+        }
+        val lo = musicChunk[musicChunkPos].toInt() and 0xFF
+        val hi = musicChunk[musicChunkPos + 1].toInt()
+        musicChunkPos += 2
+        return ((hi shl 8) or lo).toShort() / 32768.0
     }
 
     override fun queueInput(inputBuffer: ByteBuffer) {
@@ -122,7 +182,8 @@ class LectureAudioProcessor(
         if (remaining == 0) return
 
         val cfg = config
-        if (!cfg.enabled) {
+        val hasMusic = musicRaf != null && musicVolume > 0.005
+        if (!cfg.enabled && !hasMusic) {
             val out = replaceOutputBuffer(remaining)
             out.put(inputBuffer)
             out.flip()
@@ -136,21 +197,24 @@ class LectureAudioProcessor(
         val frames = remaining / (2 * channelCount)
         val dt = 1.0 / sampleRate
 
-        // High-pass coefficient
         val hpRc = 1.0 / (2.0 * PI * cfg.highPassCutoffHz.coerceIn(40.0, 220.0))
         val hpAlpha = hpRc / (hpRc + dt)
 
-        // Low/presence crossover coefficients (~280 Hz & ~2600 Hz)
-        val lowAlpha = 1.0 - exp(-2.0 * PI * 280.0 * dt)
+        val lowAlpha = 1.0 - exp(-2.0 * PI * 260.0 * dt)
         val midAlpha = 1.0 - exp(-2.0 * PI * 2600.0 * dt)
+        val airAlpha = 1.0 - exp(-2.0 * PI * 4800.0 * dt)
 
-        // Noise gate parameters
         val gateThreshold = 10.0.pow(cfg.noiseGateThresholdDb.coerceIn(-60.0, -20.0) / 20.0)
-        val gateFloor = 0.14 // Gentle reduction (~ -17 dB) so room sounds natural
+        val gateFloor = 0.14
         val gateAttack = 1.0 - exp(-1.0 / (sampleRate * 0.006))
         val gateRelease = 1.0 - exp(-1.0 / (sampleRate * 0.095))
 
-        // Compressor / auto-leveler parameters
+        val denoiseStr = cfg.adaptiveDenoiseStrength.coerceIn(0.0, 1.0)
+        val floorRise = 1.0 - exp(-1.0 / (sampleRate * 1.4))
+        val floorDrop = 1.0 - exp(-1.0 / (sampleRate * 0.06))
+        val dnAttack = 1.0 - exp(-1.0 / (sampleRate * 0.015))
+        val dnRelease = 1.0 - exp(-1.0 / (sampleRate * 0.12))
+
         val compStrength = cfg.compressorStrength.coerceIn(0.0, 1.0)
         val targetThresholdDb = -20.0 + (1.0 - compStrength) * 6.0
         val compRatio = 1.0 + compStrength * 4.5
@@ -159,31 +223,45 @@ class LectureAudioProcessor(
         val compAttack = 1.0 - exp(-1.0 / (sampleRate * 0.012))
         val compRelease = 1.0 - exp(-1.0 / (sampleRate * 0.16))
 
-        val masterGain = 10.0.pow(cfg.gainDb.coerceIn(-8.0, 14.0) / 20.0)
+        val duckAttack = 1.0 - exp(-1.0 / (sampleRate * 0.025))
+        val duckRelease = 1.0 - exp(-1.0 / (sampleRate * 0.45))
+        val duckMinGain = (1.0 - musicDuckingStrength.coerceIn(0.0, 0.95)).coerceAtLeast(0.05)
+
+        val masterGain = if (cfg.enabled) 10.0.pow(cfg.gainDb.coerceIn(-8.0, 14.0) / 20.0) else 1.0
         val clarityAmount = cfg.vocalClarityAmount.coerceIn(0.0, 1.0)
 
         for (f in 0 until frames) {
             val samples = DoubleArray(channelCount)
             var frameAbsPeak = 0.0
 
-            // 1. Read & apply per-channel filtering
             for (c in 0 until channelCount) {
                 var x = inputBuffer.short.toDouble() / 32768.0
 
-                if (cfg.highPassEnabled) {
-                    val y = hpAlpha * (hpPrevY[c] + x - hpPrevX[c])
-                    hpPrevX[c] = x
-                    hpPrevY[c] = y
-                    x = y
-                }
+                if (cfg.enabled) {
+                    if (cfg.highPassEnabled) {
+                        val y = hpAlpha * (hpPrevY[c] + x - hpPrevX[c])
+                        hpPrevX[c] = x
+                        hpPrevY[c] = y
+                        x = y
+                    }
 
-                if (cfg.vocalClarityEnabled && clarityAmount > 0.01) {
+                    // Band splitting for clarity EQ and adaptive hiss suppression
                     lpLowState[c] += lowAlpha * (x - lpLowState[c])
                     lpMidState[c] += midAlpha * (x - lpMidState[c])
+                    lpAirState[c] += airAlpha * (x - lpAirState[c])
                     val lowBand = lpLowState[c]
-                    val highBand = x - lpMidState[c]
-                    // Slight mud trim around <280Hz + presence lift >2.6kHz
-                    x = x - lowBand * (0.18 * clarityAmount) + highBand * (0.42 * clarityAmount)
+                    val midHighBand = x - lpMidState[c]
+                    val airHissBand = x - lpAirState[c]
+
+                    if (cfg.vocalClarityEnabled && clarityAmount > 0.01) {
+                        x = x - lowBand * (0.18 * clarityAmount) + midHighBand * (0.42 * clarityAmount)
+                    }
+
+                    if (cfg.adaptiveDenoiseEnabled && denoiseStr > 0.01) {
+                        // Suppress steady high-frequency hiss more aggressively during quiet energy
+                        val hissCut = (1.0 - denoiseGain) * (0.68 * denoiseStr)
+                        x -= airHissBand * hissCut
+                    }
                 }
 
                 samples[c] = x
@@ -191,17 +269,29 @@ class LectureAudioProcessor(
                 if (a > frameAbsPeak) frameAbsPeak = a
             }
 
-            // 2. Smooth Noise Gate
+            // Adaptive noise floor tracking
+            if (cfg.enabled && cfg.adaptiveDenoiseEnabled && denoiseStr > 0.01) {
+                val fCoef = if (frameAbsPeak < noiseFloorRms) floorDrop else floorRise
+                noiseFloorRms += fCoef * (frameAbsPeak - noiseFloorRms)
+                val snr = frameAbsPeak / noiseFloorRms.coerceAtLeast(1e-4)
+                val dnTarget = if (snr > 2.4) 1.0 else (1.0 - denoiseStr * 0.65).coerceIn(0.25, 1.0)
+                val dnCoef = if (dnTarget > denoiseGain) dnAttack else dnRelease
+                denoiseGain += dnCoef * (dnTarget - denoiseGain)
+            }
+
             var gain = masterGain
-            if (cfg.noiseGateEnabled) {
+            if (cfg.enabled && cfg.noiseGateEnabled) {
                 val targetGate = if (frameAbsPeak >= gateThreshold) 1.0 else gateFloor
                 val coef = if (targetGate > gateEnv) gateAttack else gateRelease
                 gateEnv += coef * (targetGate - gateEnv)
                 gain *= gateEnv
             }
 
-            // 3. RMS Soft Compressor + Auto Makeup
-            if (cfg.compressorEnabled && compStrength > 0.01) {
+            if (cfg.enabled && cfg.adaptiveDenoiseEnabled && denoiseStr > 0.01) {
+                gain *= (0.35 + 0.65 * denoiseGain)
+            }
+
+            if (cfg.enabled && cfg.compressorEnabled && compStrength > 0.01) {
                 compRmsSq += rmsAlpha * (frameAbsPeak * frameAbsPeak - compRmsSq)
                 val rms = sqrt(compRmsSq).coerceAtLeast(1e-6)
                 val levelDb = 20.0 * kotlin.math.log10(rms)
@@ -218,24 +308,34 @@ class LectureAudioProcessor(
                 gain *= compGain * makeupGain
             }
 
-            // 4. Optional Fade In / Fade Out
-            if (cfg.fadeInMs > 0L || cfg.fadeOutMs > 0L) {
+            // Optional Fade In / Fade Out on main lecture track
+            var fadeScale = 1.0
+            if (cfg.enabled && (cfg.fadeInMs > 0L || cfg.fadeOutMs > 0L)) {
                 val curMs = (processedFrames * 1000L) / sampleRate
                 if (cfg.fadeInMs > 0L && curMs < cfg.fadeInMs) {
-                    gain *= (curMs.toDouble() / cfg.fadeInMs.toDouble()).coerceIn(0.0, 1.0)
+                    fadeScale *= (curMs.toDouble() / cfg.fadeInMs.toDouble()).coerceIn(0.0, 1.0)
                 }
                 if (cfg.fadeOutMs > 0L && totalDurationMs > 0L) {
                     val remainingMs = totalDurationMs - curMs
                     if (remainingMs in 0..cfg.fadeOutMs) {
-                        gain *= (remainingMs.toDouble() / cfg.fadeOutMs.toDouble()).coerceIn(0.0, 1.0)
+                        fadeScale *= (remainingMs.toDouble() / cfg.fadeOutMs.toDouble()).coerceIn(0.0, 1.0)
                     }
                 }
+                gain *= fadeScale
             }
 
-            // 5. Soft limiter & write PCM16
+            // Optional looping background music with automatic speech ducking
+            var musicSample = 0.0
+            if (hasMusic) {
+                val isSpeaking = frameAbsPeak > maxOf(gateThreshold * 1.15, noiseFloorRms * 2.2)
+                val targetDuck = if (isSpeaking) duckMinGain else 1.0
+                val dCoef = if (targetDuck < musicDuckEnv) duckAttack else duckRelease
+                musicDuckEnv += dCoef * (targetDuck - musicDuckEnv)
+                musicSample = nextMusicSample() * musicVolume.coerceIn(0.0, 0.6) * musicDuckEnv * fadeScale
+            }
+
             for (c in 0 until channelCount) {
-                var y = samples[c] * gain
-                // Smooth soft-clip above ~0.88 to keep peaks broadcast-clean
+                var y = samples[c] * gain + musicSample
                 if (abs(y) > 0.85) {
                     y = tanh(y * 1.05) * 0.96
                 }
@@ -245,7 +345,6 @@ class LectureAudioProcessor(
             processedFrames++
         }
 
-        // Copy any trailing odd bytes defensively
         while (inputBuffer.hasRemaining()) {
             out.put(inputBuffer.get())
         }
@@ -253,16 +352,17 @@ class LectureAudioProcessor(
     }
 
     companion object {
-        fun hasAnyAudioEffect(cfg: AudioEnhanceConfig): Boolean {
-            return cfg.enabled && (
+        fun hasAnyAudioEffect(cfg: AudioEnhanceConfig, hasMusic: Boolean = false): Boolean {
+            return hasMusic || (cfg.enabled && (
                 cfg.highPassEnabled ||
                     cfg.noiseGateEnabled ||
                     cfg.vocalClarityEnabled ||
                     cfg.compressorEnabled ||
+                    cfg.adaptiveDenoiseEnabled ||
                     abs(cfg.gainDb) > 0.05 ||
                     cfg.fadeInMs > 0L ||
                     cfg.fadeOutMs > 0L
-                )
+                ))
         }
     }
 }

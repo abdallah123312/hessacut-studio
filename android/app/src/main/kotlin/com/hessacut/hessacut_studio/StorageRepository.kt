@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.StatFs
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
 import java.io.File
@@ -28,6 +29,25 @@ object StorageRepository {
     }
 
     private fun sanitizeKey(key: String): String = key.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+
+    /**
+     * Checks free device storage available for exporting 1-2+ hour lecture videos.
+     */
+    fun getStorageInfo(context: Context): Map<String, Any> {
+        val stat = StatFs(context.filesDir.absolutePath)
+        val availBytes = stat.availableBytes
+        val totalBytes = stat.totalBytes
+        return mapOf(
+            "availableBytes" to availBytes,
+            "totalBytes" to totalBytes,
+        )
+    }
+
+    fun readTextFromUri(context: Context, uri: Uri): String {
+        return context.contentResolver.openInputStream(uri)?.use { stream ->
+            stream.bufferedReader(Charsets.UTF_8).readText()
+        } ?: ""
+    }
 
     /**
      * Copies a rendered MP4 from app cache into the device's Gallery (Movies/HessaCut)
@@ -84,17 +104,23 @@ object StorageRepository {
     }
 
     /**
-     * Saves YouTube Chapters text file to Documents/HessaCut (or app files on older devices).
+     * Saves YouTube Chapters or SRT subtitle text file to Documents/HessaCut.
      */
-    fun saveChaptersText(context: Context, title: String, content: String): String? {
+    fun saveDocumentText(
+        context: Context,
+        title: String,
+        suffix: String,
+        mimeType: String,
+        content: String,
+    ): String? {
         if (content.isBlank()) return null
-        val safeName = title.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().ifEmpty { "chapters" }
-        val fileName = "${safeName}_chapters.txt"
+        val safeName = title.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().ifEmpty { "lesson" }
+        val fileName = "${safeName}_$suffix"
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val values = ContentValues().apply {
                     put(MediaStore.Files.FileColumns.DISPLAY_NAME, fileName)
-                    put(MediaStore.Files.FileColumns.MIME_TYPE, "text/plain")
+                    put(MediaStore.Files.FileColumns.MIME_TYPE, mimeType)
                     put(MediaStore.Files.FileColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOCUMENTS}/HessaCut")
                 }
                 val uri = context.contentResolver.insert(MediaStore.Files.getContentUri("external"), values)
@@ -112,6 +138,12 @@ object StorageRepository {
             null
         }
     }
+
+    fun saveChaptersText(context: Context, title: String, content: String): String? =
+        saveDocumentText(context, title, "chapters.txt", "text/plain", content)
+
+    fun saveSrtText(context: Context, title: String, content: String): String? =
+        saveDocumentText(context, title, "subtitles.srt", "application/x-subrip", content)
 
     fun shareVideo(context: Context, uriString: String, title: String) {
         val uri = Uri.parse(uriString)

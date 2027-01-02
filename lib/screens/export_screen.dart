@@ -25,12 +25,24 @@ class ExportScreen extends StatefulWidget {
 
 class _ExportScreenState extends State<ExportScreen> {
   late LectureProject _project;
+  int? _availableBytes;
 
   @override
   void initState() {
     super.initState();
     _project = widget.project;
     widget.store.addListener(_onStoreUpdate);
+    _loadStorage();
+  }
+
+  Future<void> _loadStorage() async {
+    try {
+      final info = await NativeBridge.getStorageInfo();
+      if (!mounted) return;
+      setState(() {
+        _availableBytes = (info['availableBytes'] as num?)?.toInt();
+      });
+    } catch (_) {}
   }
 
   @override
@@ -74,11 +86,10 @@ class _ExportScreenState extends State<ExportScreen> {
 
   Widget _buildSetup(ExportJobState job) {
     final cutMs = SilenceEngine.totalRemovedMs(_project);
-    final introMs = SilenceEngine.introDurationMs(_project.branding);
-    final outroMs = SilenceEngine.outroDurationMs(_project.branding);
-    final finalMs = (_project.durationMs - cutMs + introMs + outroMs)
-        .clamp(0, 10 * 3600 * 1000);
+    final finalMs = SilenceEngine.finalEditedDurationMs(_project);
     final estBytes = SilenceEngine.estimateExportBytes(_project);
+    final reqBytes = (estBytes * 1.35).round();
+    final lowStorage = _availableBytes != null && _availableBytes! < reqBytes;
     final hasLogo = _project.branding.logoUri != null &&
         _project.branding.logoUri!.isNotEmpty;
     final hasIntro = _project.branding.autoIntroEnabled ||
@@ -89,6 +100,43 @@ class _ExportScreenState extends State<ExportScreen> {
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
       children: [
+        if (lowStorage) ...[
+          Container(
+            padding: const EdgeInsets.all(13),
+            margin: const EdgeInsets.only(bottom: 12),
+            decoration: BoxDecoration(
+              color: StudioColors.amber.withValues(alpha: 0.14),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: StudioColors.amber.withValues(alpha: 0.55)),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.sd_storage_outlined, color: StudioColors.amber),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    'تحذير مساحة منخفضة: المتاح ${SilenceEngine.formatFileSize(_availableBytes!)} والمطلوب تقريباً ${SilenceEngine.formatFileSize(reqBytes)}. اختر دقة 720p أو فرّغ مساحة قبل التصدير.',
+                    style: const TextStyle(color: StudioColors.textPrimary, fontSize: 12, height: 1.35),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ] else if (_availableBytes != null) ...[
+          Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: Row(
+              children: [
+                const Icon(Icons.check_circle_outline_rounded, color: StudioColors.emerald, size: 15),
+                const SizedBox(width: 6),
+                Text(
+                  'المساحة المتاحة: ${SilenceEngine.formatFileSize(_availableBytes!)} (كافية للتصدير)',
+                  style: const TextStyle(color: StudioColors.emerald, fontSize: 11.5),
+                ),
+              ],
+            ),
+          ),
+        ],
         if (job.errorMessage != null) ...[
           Container(
             padding: const EdgeInsets.all(14),
@@ -348,6 +396,42 @@ class _ExportScreenState extends State<ExportScreen> {
                 icon: Icons.bookmarks_outlined,
                 color: StudioColors.amber,
               ),
+              if ((_project.playbackSpeed - 1.0).abs() > 0.02)
+                StudioPillBadge(
+                  label: 'سرعة ${_project.playbackSpeed}x',
+                  icon: Icons.speed_rounded,
+                  color: StudioColors.primary,
+                ),
+              if (_project.aspectRatio != 'original')
+                StudioPillBadge(
+                  label: 'أبعاد ${_project.aspectRatio} (${_project.cropMode == "crop" ? "قص" : "احتواء"})',
+                  icon: Icons.aspect_ratio_rounded,
+                  color: StudioColors.sky,
+                ),
+              if (_project.blurRegions.isNotEmpty)
+                StudioPillBadge(
+                  label: 'تمويه (${_project.blurRegions.length})',
+                  icon: Icons.blur_on_rounded,
+                  color: StudioColors.sky,
+                ),
+              if (_project.music.enabled && _project.music.audioUri != null)
+                const StudioPillBadge(
+                  label: 'خلفية صوتية + Ducking',
+                  icon: Icons.music_note_rounded,
+                  color: StudioColors.amber,
+                ),
+              if (_project.dipToBlackMs > 0)
+                StudioPillBadge(
+                  label: 'انتقال ${_project.dipToBlackMs / 1000} ث',
+                  icon: Icons.gradient_rounded,
+                  color: StudioColors.amber,
+                ),
+              if (_project.subtitles.enabled && _project.subtitles.cues.isNotEmpty)
+                StudioPillBadge(
+                  label: 'ترجمة (${_project.subtitles.cues.length} سطر)',
+                  icon: Icons.subtitles_outlined,
+                  color: StudioColors.emerald,
+                ),
             ],
           ),
         ),

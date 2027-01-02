@@ -266,6 +266,8 @@ class AudioSettings {
   final bool compressorEnabled;
   final double compressorStrength;
   final double gainDb;
+  final bool adaptiveDenoiseEnabled;
+  final double adaptiveDenoiseStrength; // 0.0 .. 1.0
   final int fadeInMs;
   final int fadeOutMs;
 
@@ -281,6 +283,8 @@ class AudioSettings {
     this.compressorEnabled = true,
     this.compressorStrength = 0.60,
     this.gainDb = 1.5,
+    this.adaptiveDenoiseEnabled = true,
+    this.adaptiveDenoiseStrength = 0.45,
     this.fadeInMs = 300,
     this.fadeOutMs = 600,
   });
@@ -364,6 +368,8 @@ class AudioSettings {
     bool? compressorEnabled,
     double? compressorStrength,
     double? gainDb,
+    bool? adaptiveDenoiseEnabled,
+    double? adaptiveDenoiseStrength,
     int? fadeInMs,
     int? fadeOutMs,
   }) =>
@@ -379,6 +385,10 @@ class AudioSettings {
         compressorEnabled: compressorEnabled ?? this.compressorEnabled,
         compressorStrength: compressorStrength ?? this.compressorStrength,
         gainDb: gainDb ?? this.gainDb,
+        adaptiveDenoiseEnabled:
+            adaptiveDenoiseEnabled ?? this.adaptiveDenoiseEnabled,
+        adaptiveDenoiseStrength:
+            adaptiveDenoiseStrength ?? this.adaptiveDenoiseStrength,
         fadeInMs: fadeInMs ?? this.fadeInMs,
         fadeOutMs: fadeOutMs ?? this.fadeOutMs,
       );
@@ -395,6 +405,8 @@ class AudioSettings {
         'compressorEnabled': compressorEnabled,
         'compressorStrength': compressorStrength,
         'gainDb': gainDb,
+        'adaptiveDenoiseEnabled': adaptiveDenoiseEnabled,
+        'adaptiveDenoiseStrength': adaptiveDenoiseStrength,
         'fadeInMs': fadeInMs,
         'fadeOutMs': fadeOutMs,
       };
@@ -416,6 +428,9 @@ class AudioSettings {
       compressorStrength:
           (json['compressorStrength'] as num?)?.toDouble() ?? 0.60,
       gainDb: (json['gainDb'] as num?)?.toDouble() ?? 1.5,
+      adaptiveDenoiseEnabled: json['adaptiveDenoiseEnabled'] as bool? ?? true,
+      adaptiveDenoiseStrength:
+          (json['adaptiveDenoiseStrength'] as num?)?.toDouble() ?? 0.45,
       fadeInMs: (json['fadeInMs'] as num?)?.toInt() ?? 300,
       fadeOutMs: (json['fadeOutMs'] as num?)?.toInt() ?? 600,
     );
@@ -809,6 +824,198 @@ class BrandKit {
       );
 }
 
+class BlurRegion {
+  final String id;
+  final String label;
+  final double x; // normalized 0..1 left
+  final double y; // normalized 0..1 top
+  final double width; // normalized 0..1
+  final double height; // normalized 0..1
+  final double strength; // 0.2 .. 1.0
+
+  const BlurRegion({
+    required this.id,
+    this.label = 'منطقة تعتيم',
+    this.x = 0.08,
+    this.y = 0.06,
+    this.width = 0.30,
+    this.height = 0.14,
+    this.strength = 0.85,
+  });
+
+  BlurRegion copyWith({
+    String? label,
+    double? x,
+    double? y,
+    double? width,
+    double? height,
+    double? strength,
+  }) =>
+      BlurRegion(
+        id: id,
+        label: label ?? this.label,
+        x: x ?? this.x,
+        y: y ?? this.y,
+        width: width ?? this.width,
+        height: height ?? this.height,
+        strength: strength ?? this.strength,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'label': label,
+        'x': x,
+        'y': y,
+        'width': width,
+        'height': height,
+        'strength': strength,
+      };
+
+  factory BlurRegion.fromJson(Map<String, dynamic> json) => BlurRegion(
+        id: json['id'] as String? ?? 'blur_${DateTime.now().microsecondsSinceEpoch}',
+        label: json['label'] as String? ?? 'منطقة تعتيم',
+        x: (json['x'] as num?)?.toDouble() ?? 0.08,
+        y: (json['y'] as num?)?.toDouble() ?? 0.06,
+        width: (json['width'] as num?)?.toDouble() ?? 0.30,
+        height: (json['height'] as num?)?.toDouble() ?? 0.14,
+        strength: (json['strength'] as num?)?.toDouble() ?? 0.85,
+      );
+}
+
+class SubtitleCue {
+  final String id;
+  final int startMs;
+  final int endMs;
+  final String text;
+
+  const SubtitleCue({
+    required this.id,
+    required this.startMs,
+    required this.endMs,
+    required this.text,
+  });
+
+  SubtitleCue copyWith({int? startMs, int? endMs, String? text}) => SubtitleCue(
+        id: id,
+        startMs: startMs ?? this.startMs,
+        endMs: endMs ?? this.endMs,
+        text: text ?? this.text,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'startMs': startMs,
+        'endMs': endMs,
+        'text': text,
+      };
+
+  factory SubtitleCue.fromJson(Map<String, dynamic> json) => SubtitleCue(
+        id: json['id'] as String? ?? 'sub_${DateTime.now().microsecondsSinceEpoch}',
+        startMs: (json['startMs'] as num?)?.toInt() ?? 0,
+        endMs: (json['endMs'] as num?)?.toInt() ?? 0,
+        text: json['text'] as String? ?? '',
+      );
+}
+
+class SubtitleSettings {
+  final bool enabled;
+  final bool burnIn;
+  final double fontSizeScale; // 0.7 .. 1.5
+  final List<SubtitleCue> cues;
+
+  const SubtitleSettings({
+    this.enabled = false,
+    this.burnIn = true,
+    this.fontSizeScale = 1.0,
+    this.cues = const [],
+  });
+
+  SubtitleSettings copyWith({
+    bool? enabled,
+    bool? burnIn,
+    double? fontSizeScale,
+    List<SubtitleCue>? cues,
+  }) =>
+      SubtitleSettings(
+        enabled: enabled ?? this.enabled,
+        burnIn: burnIn ?? this.burnIn,
+        fontSizeScale: fontSizeScale ?? this.fontSizeScale,
+        cues: cues ?? this.cues,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'enabled': enabled,
+        'burnIn': burnIn,
+        'fontSizeScale': fontSizeScale,
+        'cues': cues.map((e) => e.toJson()).toList(),
+      };
+
+  factory SubtitleSettings.fromJson(Map<String, dynamic>? json) {
+    if (json == null) return const SubtitleSettings();
+    return SubtitleSettings(
+      enabled: json['enabled'] as bool? ?? false,
+      burnIn: json['burnIn'] as bool? ?? true,
+      fontSizeScale: (json['fontSizeScale'] as num?)?.toDouble() ?? 1.0,
+      cues: (json['cues'] as List?)
+              ?.map((e) =>
+                  SubtitleCue.fromJson(Map<String, dynamic>.from(e as Map)))
+              .toList() ??
+          const [],
+    );
+  }
+}
+
+class MusicSettings {
+  final bool enabled;
+  final String? audioUri;
+  final String? displayName;
+  final double volume; // 0.0 .. 0.6
+  final double duckingStrength; // 0.0 .. 0.95 (how much to drop during speech)
+
+  const MusicSettings({
+    this.enabled = false,
+    this.audioUri,
+    this.displayName,
+    this.volume = 0.22,
+    this.duckingStrength = 0.72,
+  });
+
+  MusicSettings copyWith({
+    bool? enabled,
+    Object? audioUri = _sentinel,
+    Object? displayName = _sentinel,
+    double? volume,
+    double? duckingStrength,
+  }) =>
+      MusicSettings(
+        enabled: enabled ?? this.enabled,
+        audioUri: audioUri == _sentinel ? this.audioUri : audioUri as String?,
+        displayName:
+            displayName == _sentinel ? this.displayName : displayName as String?,
+        volume: volume ?? this.volume,
+        duckingStrength: duckingStrength ?? this.duckingStrength,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'enabled': enabled,
+        'audioUri': audioUri,
+        'displayName': displayName,
+        'volume': volume,
+        'duckingStrength': duckingStrength,
+      };
+
+  factory MusicSettings.fromJson(Map<String, dynamic>? json) {
+    if (json == null) return const MusicSettings();
+    return MusicSettings(
+      enabled: json['enabled'] as bool? ?? false,
+      audioUri: json['audioUri'] as String?,
+      displayName: json['displayName'] as String?,
+      volume: (json['volume'] as num?)?.toDouble() ?? 0.22,
+      duckingStrength: (json['duckingStrength'] as num?)?.toDouble() ?? 0.72,
+    );
+  }
+}
+
 class LectureProject {
   final String id;
   final String title;
@@ -830,6 +1037,13 @@ class LectureProject {
   final int trimStartMs;
   final int trimEndMs; // 0 means full durationMs
   final List<TimeRange> manualCuts;
+  final List<BlurRegion> blurRegions;
+  final SubtitleSettings subtitles;
+  final MusicSettings music;
+  final double playbackSpeed; // 0.75 .. 2.0 (preserves natural pitch)
+  final String aspectRatio; // original, 16:9, 9:16, 1:1
+  final String cropMode; // fit, crop
+  final int dipToBlackMs; // 0 = off, 400..1500
   final int updatedAtMs;
 
   const LectureProject({
@@ -853,10 +1067,18 @@ class LectureProject {
     this.trimStartMs = 0,
     this.trimEndMs = 0,
     this.manualCuts = const [],
+    this.blurRegions = const [],
+    this.subtitles = const SubtitleSettings(),
+    this.music = const MusicSettings(),
+    this.playbackSpeed = 1.0,
+    this.aspectRatio = 'original',
+    this.cropMode = 'fit',
+    this.dipToBlackMs = 0,
     required this.updatedAtMs,
   });
 
-  bool get isPortrait => height > width;
+  bool get isPortrait =>
+      aspectRatio == '9:16' || (aspectRatio == 'original' && height > width);
   int get effectiveTrimEndMs =>
       (trimEndMs > 0 && trimEndMs <= durationMs) ? trimEndMs : durationMs;
   bool get hasManualEdits =>
@@ -882,6 +1104,13 @@ class LectureProject {
     int? trimStartMs,
     int? trimEndMs,
     List<TimeRange>? manualCuts,
+    List<BlurRegion>? blurRegions,
+    SubtitleSettings? subtitles,
+    MusicSettings? music,
+    double? playbackSpeed,
+    String? aspectRatio,
+    String? cropMode,
+    int? dipToBlackMs,
     int? updatedAtMs,
   }) =>
       LectureProject(
@@ -905,6 +1134,13 @@ class LectureProject {
         trimStartMs: trimStartMs ?? this.trimStartMs,
         trimEndMs: trimEndMs ?? this.trimEndMs,
         manualCuts: manualCuts ?? this.manualCuts,
+        blurRegions: blurRegions ?? this.blurRegions,
+        subtitles: subtitles ?? this.subtitles,
+        music: music ?? this.music,
+        playbackSpeed: playbackSpeed ?? this.playbackSpeed,
+        aspectRatio: aspectRatio ?? this.aspectRatio,
+        cropMode: cropMode ?? this.cropMode,
+        dipToBlackMs: dipToBlackMs ?? this.dipToBlackMs,
         updatedAtMs: updatedAtMs ?? DateTime.now().millisecondsSinceEpoch,
       );
 
@@ -929,6 +1165,13 @@ class LectureProject {
         'trimStartMs': trimStartMs,
         'trimEndMs': trimEndMs,
         'manualCuts': manualCuts.map((e) => e.toJson()).toList(),
+        'blurRegions': blurRegions.map((e) => e.toJson()).toList(),
+        'subtitles': subtitles.toJson(),
+        'music': music.toJson(),
+        'playbackSpeed': playbackSpeed,
+        'aspectRatio': aspectRatio,
+        'cropMode': cropMode,
+        'dipToBlackMs': dipToBlackMs,
         'updatedAtMs': updatedAtMs,
       };
 
@@ -966,6 +1209,21 @@ class LectureProject {
                     TimeRange.fromJson(Map<String, dynamic>.from(e as Map)))
                 .toList() ??
             const [],
+        blurRegions: (json['blurRegions'] as List?)
+                ?.map((e) =>
+                    BlurRegion.fromJson(Map<String, dynamic>.from(e as Map)))
+                .toList() ??
+            const [],
+        subtitles: SubtitleSettings.fromJson(json['subtitles'] == null
+            ? null
+            : Map<String, dynamic>.from(json['subtitles'] as Map)),
+        music: MusicSettings.fromJson(json['music'] == null
+            ? null
+            : Map<String, dynamic>.from(json['music'] as Map)),
+        playbackSpeed: (json['playbackSpeed'] as num?)?.toDouble() ?? 1.0,
+        aspectRatio: json['aspectRatio'] as String? ?? 'original',
+        cropMode: json['cropMode'] as String? ?? 'fit',
+        dipToBlackMs: (json['dipToBlackMs'] as num?)?.toInt() ?? 0,
         updatedAtMs: (json['updatedAtMs'] as num?)?.toInt() ??
             DateTime.now().millisecondsSinceEpoch,
       );

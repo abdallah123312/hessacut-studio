@@ -73,6 +73,20 @@ class MainActivity : FlutterActivity() {
                     "pickImage" -> {
                         launchDocumentPicker("image/*", "image", result)
                     }
+                    "pickAudio" -> {
+                        launchDocumentPicker("audio/*", "audio", result)
+                    }
+                    "pickSrt" -> {
+                        launchDocumentPicker("*/*", "srt", result)
+                    }
+                    "getStorageInfo" -> {
+                        result.success(StorageRepository.getStorageInfo(this))
+                    }
+                    "saveSrtText" -> {
+                        val title = call.argument<String>("title") ?: "subtitles"
+                        val content = call.argument<String>("content") ?: ""
+                        result.success(StorageRepository.saveSrtText(this, title, content))
+                    }
                     "inspectVideo" -> {
                         val uriStr = call.argument<String>("uri")
                         if (uriStr.isNullOrBlank()) {
@@ -261,11 +275,23 @@ class MainActivity : FlutterActivity() {
                     val meta = MediaMetadataHelper.inspectVideo(this, uri, cacheDir)
                     mainHandler.post { cb.success(meta) }
                 }.start()
+            } else if (kind == "srt") {
+                Thread {
+                    val content = try {
+                        StorageRepository.readTextFromUri(this, uri)
+                    } catch (_: Exception) {
+                        ""
+                    }
+                    val name = MediaMetadataHelper.queryDisplayName(this, uri) ?: "subtitles.srt"
+                    mainHandler.post {
+                        cb.success(mapOf("uri" to uri.toString(), "displayName" to name, "content" to content))
+                    }
+                }.start()
             } else {
                 cb.success(
                     mapOf(
                         "uri" to uri.toString(),
-                        "displayName" to (MediaMetadataHelper.queryDisplayName(this, uri) ?: "image.png"),
+                        "displayName" to (MediaMetadataHelper.queryDisplayName(this, uri) ?: if (kind == "audio") "music.mp3" else "image.png"),
                     )
                 )
             }
